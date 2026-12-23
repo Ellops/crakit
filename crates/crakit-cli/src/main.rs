@@ -84,10 +84,10 @@ enum Commands {
         /// Supplier name (default: `supplier` in `crakit.toml`).
         #[arg(long)]
         supplier: Option<String>,
-        /// RFC 3339 timestamp. Default: `SOURCE_DATE_EPOCH` if set, otherwise none, so the
-        /// output is the same on every run.
+        /// Time of the SBOM, such as `2026-12-23T12:00:00Z`. Default: `SOURCE_DATE_EPOCH` if
+        /// set, otherwise none, so the output is the same on every run.
         #[arg(long)]
-        timestamp: Option<String>,
+        timestamp: Option<Timestamp>,
     },
     /// Check the project: known vulnerabilities, disclosure policy, support period, release key.
     ///
@@ -166,7 +166,14 @@ struct BundleArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            // clap would exit with 2, but that means here that a check failed.
+            return ExitCode::from(u8::from(err.use_stderr()));
+        }
+    };
     match run(cli.command) {
         Ok(code) => code,
         Err(msg) => {
@@ -223,7 +230,10 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
         } => {
             let (graph, pol) = load_project(&project, None)?;
             let opts = SbomOptions {
-                timestamp: sbom_timestamp(timestamp)?,
+                timestamp: match timestamp {
+                    Some(given) => Some(to_seconds(given)?),
+                    None => source_date_epoch()?,
+                },
                 supplier: supplier.or_else(|| pol.supplier.clone()),
             };
             let doc = render_sbom(&graph, format.into(), &opts);
@@ -279,7 +289,8 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
         }
         Commands::Bundle(args) => bundle(args),
         Commands::Verify { bundle, pubkey } => {
-            let key_text = if pubkey.trim().len() == 64 {
+            let is_key = |c: char| c.is_ascii_hexdigit();
+            let key_text = if pubkey.len() == 64 && pubkey.chars().all(is_key) {
                 pubkey
             } else {
                 fs::read_to_string(&pubkey).map_err(|e| format!("read public key {pubkey}: {e}"))?
@@ -348,11 +359,9 @@ fn bundle(args: BundleArgs) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(2));
     }
 
-    let now = Timestamp::from_second(Timestamp::now().as_second())
-        .map_err(|e| e.to_string())?
-        .to_string();
+    let now = to_seconds(Timestamp::now())?;
     let opts = SbomOptions {
-        timestamp: sbom_timestamp(Some(now.clone()))?,
+        timestamp: Some(source_date_epoch()?.unwrap_or_else(|| now.clone())),
         supplier: policy.supplier.clone(),
     };
     let sbom = |format| {
@@ -484,17 +493,24 @@ fn load_project(
 
 /// `SOURCE_DATE_EPOCH` is the usual way to ask for reproducible dates
 /// (<https://reproducible-builds.org/specs/source-date-epoch/>).
-fn sbom_timestamp(fallback: Option<String>) -> Result<Option<String>, String> {
+fn source_date_epoch() -> Result<Option<String>, String> {
     let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH") else {
-        return Ok(fallback);
+        return Ok(None);
     };
-    let date = raw
+    let time = raw
         .trim()
         .parse()
         .ok()
         .and_then(|secs| Timestamp::from_second(secs).ok())
         .ok_or_else(|| format!("SOURCE_DATE_EPOCH is not a Unix time: `{raw}`"))?;
-    Ok(Some(date.to_string()))
+    to_seconds(time).map(Some)
+}
+
+/// SPDX allows no fractions of a second.
+fn to_seconds(time: Timestamp) -> Result<String, String> {
+    Timestamp::from_second(time.as_second())
+        .map(|t| t.to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn evaluate(

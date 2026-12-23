@@ -194,6 +194,34 @@ fn init_takes_the_name_of_the_package_or_the_folder() {
 }
 
 #[test]
+fn the_time_in_an_sbom_is_the_one_asked_for() {
+    let s = Setup::new();
+    let sbom = |epoch: Option<&str>, args: &[&str]| {
+        let mut command = crakit();
+        command.env_remove("SOURCE_DATE_EPOCH");
+        if let Some(epoch) = epoch {
+            command.env("SOURCE_DATE_EPOCH", epoch);
+        }
+        command.args(["sbom", "--format", "spdx", "--project"]);
+        Setup::run(command.arg(s.path("demo-fw")).args(args))
+    };
+    let given = ["--timestamp", "2026-12-23T12:00:00.5+01:00"];
+    for (epoch, args, want) in [
+        (None, &[][..], "1970-01-01T00:00:00Z"),
+        (Some("1700000000"), &[][..], "2023-11-14T22:13:20Z"),
+        (Some("1700000000"), &given[..], "2026-12-23T11:00:00Z"),
+    ] {
+        let (code, text) = sbom(epoch, args);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains(&format!("\"created\": \"{want}\"")), "{want}");
+    }
+    assert_eq!(sbom(Some("soon"), &[]).0, Some(1));
+    // A wrong option is an error, not a failed check.
+    assert_eq!(sbom(None, &["--timestamp", "yesterday"]).0, Some(1));
+    assert_eq!(Setup::run(crakit().arg("--version")).0, Some(0));
+}
+
+#[test]
 fn nothing_is_overwritten() {
     let s = Setup::new();
     let key = fs::read(s.path("keys/release.key")).unwrap();
