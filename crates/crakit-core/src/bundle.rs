@@ -6,7 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -85,10 +84,15 @@ impl fmt::Debug for ReleaseSigningKey {
 }
 
 impl ReleaseSigningKey {
-    /// Generates a fresh Ed25519 signing key from the OS CSPRNG.
+    /// Generates a new key from the random numbers of the operating system.
+    ///
+    /// # Panics
+    /// If the operating system has none. A weak key would be worse.
     #[must_use]
     pub fn generate() -> Self {
-        Self(SigningKey::generate(&mut OsRng))
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).expect("the operating system gives random numbers");
+        Self(SigningKey::from_bytes(&secret))
     }
 
     /// Loads a 32-byte signing key encoded as 64 hex characters (ignoring whitespace).
