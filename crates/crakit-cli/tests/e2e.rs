@@ -179,6 +179,21 @@ fn only_the_pinned_key_can_sign() {
 }
 
 #[test]
+fn init_takes_the_name_of_the_package_or_the_folder() {
+    let s = Setup::new();
+    let init = |dir: &str| {
+        fs::create_dir_all(s.path(dir)).unwrap();
+        let mut command = crakit();
+        command.args(["init", "--force"]).current_dir(s.path(dir));
+        assert_eq!(Setup::run(&mut command).0, Some(0));
+        fs::read_to_string(s.path(dir).join("crakit.toml")).unwrap()
+    };
+    fs::rename(s.path("demo-fw"), s.path("checkout-2")).unwrap();
+    assert!(init("checkout-2").contains("product = \"demo-fw\""));
+    assert!(init("empty-folder").contains("product = \"empty-folder\""));
+}
+
+#[test]
 fn nothing_is_overwritten() {
     let s = Setup::new();
     let key = fs::read(s.path("keys/release.key")).unwrap();

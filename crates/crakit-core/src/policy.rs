@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
 use jiff::ToSpan;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::advisory::{AdvisoryDb, AdvisoryMatch, Severity};
@@ -55,13 +55,13 @@ pub struct Policy {
     /// Product name.
     pub product: String,
     /// Product version. Needed only for a workspace whose members have different versions.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "filled")]
     pub version: Option<String>,
     /// Manufacturer or supplier name placed in SBOMs and manifests.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "filled")]
     pub supplier: Option<String>,
     /// Where to report a vulnerability: an email address or a web page.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "filled")]
     pub security_contact: Option<String>,
     /// First day the product was on the market (`YYYY-MM-DD`). The support period starts
     /// here.
@@ -71,7 +71,7 @@ pub struct Policy {
     #[serde(default)]
     pub support_until: Option<Date>,
     /// Why support lasts less than five years, if it does.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "filled")]
     pub short_support_reason: Option<String>,
     /// Fail without a `SECURITY.md`.
     #[serde(default = "default_true")]
@@ -80,11 +80,18 @@ pub struct Policy {
     #[serde(default = "default_true")]
     pub require_signed_releases: bool,
     /// Ed25519 public key (64 hex characters) that signs the releases.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "filled")]
     pub release_pubkey_hex: Option<String>,
     /// Lowest severity that fails the check. Lower ones are warnings.
     #[serde(default = "default_fail_severity")]
     pub fail_on_severity: Severity,
+}
+
+/// Reads a text setting. An empty one, as in the starter file, counts as not set.
+fn filled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    let text = text.trim();
+    Ok((!text.is_empty()).then(|| text.to_string()))
 }
 
 const fn default_true() -> bool {
@@ -411,7 +418,7 @@ fn check_disclosure(project_dir: &Path, policy: &Policy) -> Outcome {
     let file = SECURITY_FILES.iter().find(|name| {
         fs::read_to_string(project_dir.join(name)).is_ok_and(|text| !text.trim().is_empty())
     });
-    match (file, filled(policy.security_contact.as_ref())) {
+    match (file, &policy.security_contact) {
         (Some(file), Some(contact)) => (CheckStatus::Pass, format!("{file}, contact {contact}")),
         (Some(file), None) => (
             CheckStatus::Warn,
@@ -445,7 +452,7 @@ fn check_support(policy: &Policy, today: Date) -> Outcome {
     if long_enough {
         return (CheckStatus::Pass, format!("security updates until {end}"));
     }
-    if let Some(reason) = filled(policy.short_support_reason.as_ref()) {
+    if let Some(reason) = &policy.short_support_reason {
         return (
             CheckStatus::Pass,
             format!("security updates until {end}, less than five years: {reason}"),
@@ -471,7 +478,7 @@ fn check_support(policy: &Policy, today: Date) -> Outcome {
 }
 
 fn check_release_key(policy: &Policy) -> Outcome {
-    match filled(policy.release_pubkey_hex.as_ref()) {
+    match &policy.release_pubkey_hex {
         Some(key) => match ReleaseVerifyingKey::from_hex(key) {
             Ok(key) => (
                 CheckStatus::Pass,
@@ -485,10 +492,6 @@ fn check_release_key(policy: &Policy) -> Outcome {
         ),
         None => (CheckStatus::Pass, "not required by crakit.toml".to_string()),
     }
-}
-
-fn filled(text: Option<&String>) -> Option<&str> {
-    text.map(|t| t.trim()).filter(|t| !t.is_empty())
 }
 
 #[cfg(test)]
@@ -542,6 +545,10 @@ mod tests {
     fn the_starter_file_asks_for_what_it_cannot_know() {
         let starter: Policy = toml::from_str(&Policy::starter_toml("a \"b\" \\ c")).unwrap();
         assert_eq!(starter.product, "a \"b\" \\ c");
+        assert_eq!(
+            (&starter.supplier, &starter.security_contact),
+            (&None, &None)
+        );
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("SECURITY.md"), "Write to us.\n").unwrap();
         let report = evaluate_project(tmp.path(), &graph(), &starter, None, None, day(TODAY));

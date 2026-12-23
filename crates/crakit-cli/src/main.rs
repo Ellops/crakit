@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! CLI frontend for `crakit`: EU Cyber Resilience Act (CRA) SBOM generation,
-//! policy compliance gating, and Ed25519 signed release bundles.
+//! The `crakit` program. See the README for what each command does.
 
 use std::fs;
 use std::io::Write;
@@ -28,7 +27,7 @@ use jiff::Timestamp;
 #[command(
     name = "crakit",
     version,
-    about = "EU Cyber Resilience Act (CRA) SBOM, policy gate, and Ed25519 release attestation tool"
+    about = "Checks a Rust project before a release, makes its SBOM, and signs the result"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -53,12 +52,12 @@ impl From<CliSbomFormat> for SbomFormat {
 #[derive(Subcommand)]
 #[allow(clippy::doc_markdown)]
 enum Commands {
-    /// Scaffold a starter `crakit.toml` policy file in a project directory.
+    /// Write a `crakit.toml` to start from.
     Init {
         /// Target project directory.
         #[arg(long, default_value = ".")]
         project: PathBuf,
-        /// Product name (defaults to directory name).
+        /// Product name. Default: the root package, or else the folder.
         #[arg(long)]
         product: Option<String>,
         /// Overwrite existing `crakit.toml`.
@@ -106,10 +105,10 @@ enum Commands {
         /// OpenVEX document that explains advisories.
         #[arg(long)]
         vex: Option<PathBuf>,
-        /// Optional Markdown report output path.
+        /// Also write the results to this Markdown file.
         #[arg(long)]
         report: Option<PathBuf>,
-        /// Emit machine-readable JSON instead of a table.
+        /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
     },
@@ -193,15 +192,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 ));
             }
             fs::create_dir_all(&project).map_err(|e| format!("create dir: {e}"))?;
-            let name = product.unwrap_or_else(|| {
-                // `.` has no name of its own, so ask for the full path.
-                fs::canonicalize(&project)
-                    .unwrap_or_else(|_| project.clone())
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("product")
-                    .to_string()
-            });
+            let name = product.unwrap_or_else(|| product_name(&project));
             fs::write(&target, Policy::starter_toml(&name))
                 .map_err(|e| format!("write {}: {e}", target.display()))?;
             println!("wrote {}", target.display());
@@ -435,15 +426,14 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 fn load_release_key(path: &Path, policy: &Policy) -> Result<ReleaseSigningKey, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let key = ReleaseSigningKey::from_hex(&text).map_err(|e| e.to_string())?;
-    let pinned = policy.release_pubkey_hex.as_deref().unwrap_or("").trim();
     let given = key.verifying_key().to_hex();
-    if !pinned.is_empty() && !pinned.eq_ignore_ascii_case(&given) {
-        return Err(format!(
+    match &policy.release_pubkey_hex {
+        Some(pinned) if !pinned.eq_ignore_ascii_case(&given) => Err(format!(
             "{} is not the release key: crakit.toml has {pinned}, this one is {given}",
             path.display()
-        ));
+        )),
+        _ => Ok(key),
     }
-    Ok(key)
 }
 
 /// The file name of the artifact, unless the bundle needs that name for another file.
@@ -467,6 +457,18 @@ fn artifact_name(artifact: &Path) -> Result<String, String> {
         ));
     }
     Ok(name.to_string())
+}
+
+/// The name of the root package, or else of the folder.
+fn product_name(project: &Path) -> String {
+    if let Ok(graph) = DependencyGraph::from_project_dir(project) {
+        return graph.root_name;
+    }
+    // `.` has no name of its own, so ask for the full path.
+    fs::canonicalize(project)
+        .ok()
+        .and_then(|full| Some(full.file_name()?.to_str()?.to_string()))
+        .unwrap_or_else(|| "product".to_string())
 }
 
 /// Reads the project and its policy. The policy names a workspace that has no root package.
