@@ -20,6 +20,7 @@
 //! assert_eq!(sbom["bomFormat"], "CycloneDX");
 //! ```
 
+pub mod advisory;
 pub mod bundle;
 pub mod lockfile;
 pub mod policy;

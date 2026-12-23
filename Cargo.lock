@@ -301,6 +301,7 @@ name = "crakit-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "cvss",
  "ed25519-dalek",
  "glob",
  "hex",
@@ -375,6 +376,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "cvss"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11147ff68f855ef1b74c07e9b64489d0967baf41047e82505e13f0a96cf41360"
 
 [[package]]
 name = "der"

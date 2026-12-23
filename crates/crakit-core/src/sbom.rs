@@ -1,4 +1,4 @@
-//! `CycloneDX` 1.6 and SPDX 2.3 JSON SBOMs.
+//! CycloneDX 1.6 and SPDX 2.3 JSON SBOMs.
 //!
 //! The same `Cargo.lock`, manifests and [`SbomOptions`] always give the same bytes: nothing
 //! random goes in, and a timestamp only if the caller passes one.
@@ -18,7 +18,7 @@ const CRAKIT_UUID_NAMESPACE: Uuid = Uuid::from_bytes([
 /// Supported SBOM output formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbomFormat {
-    /// `CycloneDX` JSON 1.6.
+    /// CycloneDX JSON 1.6.
     CycloneDx,
     /// SPDX JSON 2.3.
     Spdx,
@@ -27,7 +27,7 @@ pub enum SbomFormat {
 /// Optional metadata written into SBOMs.
 #[derive(Debug, Clone, Default)]
 pub struct SbomOptions {
-    /// RFC 3339 timestamp. Without it, `CycloneDX` has none and SPDX, where the field is
+    /// RFC 3339 timestamp. Without it, CycloneDX has none and SPDX, where the field is
     /// mandatory, says 1970-01-01.
     pub timestamp: Option<String>,
     /// Supplier or manufacturer name.
@@ -88,7 +88,7 @@ fn content_uuid(document: &Value) -> Uuid {
     Uuid::new_v5(&CRAKIT_UUID_NAMESPACE, document.to_string().as_bytes())
 }
 
-/// Generates a `CycloneDX` 1.6 JSON document.
+/// Generates a CycloneDX 1.6 JSON document.
 #[must_use]
 pub fn build_cyclonedx(graph: &DependencyGraph, opts: &SbomOptions) -> Value {
     let root_ref = root_purl(graph);

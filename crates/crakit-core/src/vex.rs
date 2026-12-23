@@ -1,19 +1,23 @@
-//! Offline OSV-compatible advisory matching and OpenVEX-style justification statements.
+//! [OpenVEX](https://github.com/openvex/spec) documents: why a known vulnerability does not
+//! affect a product.
+//!
+//! A statement counts only if it names this product (or the crate itself) and gives a
+//! reason.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use semver::{Version, VersionReq};
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::advisory::AdvisoryMatch;
 use crate::lockfile::DependencyGraph;
 
-/// Errors raised while loading advisories or VEX documents.
+/// Errors raised while loading an OpenVEX document.
 #[derive(Debug, Error)]
 pub enum VexError {
-    /// Failed to read JSON file.
+    /// Failed to read the file.
     #[error("failed to read {path}: {source}")]
     Io {
         /// File path.
@@ -22,8 +26,8 @@ pub enum VexError {
         #[source]
         source: std::io::Error,
     },
-    /// Invalid JSON payload.
-    #[error("failed to parse JSON in {path}: {source}")]
+    /// The file is not an OpenVEX document.
+    #[error("{path} is not an OpenVEX document: {source}")]
     Json {
         /// File path.
         path: PathBuf,
@@ -31,261 +35,352 @@ pub enum VexError {
         #[source]
         source: serde_json::Error,
     },
+    /// The document breaks a rule of the specification.
+    #[error("{path}: {problem}")]
+    Invalid {
+        /// File path.
+        path: PathBuf,
+        /// What is wrong.
+        problem: String,
+    },
 }
 
-/// Severity level assigned to an advisory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum Severity {
-    /// Informational or low impact.
-    Low,
-    /// Moderate impact.
-    Medium,
-    /// High impact; fails default CRA gate unless mitigated by VEX.
-    High,
-    /// Critical impact; fails default CRA gate unless mitigated by VEX.
-    Critical,
-}
-
-/// Simplified offline OSV-style advisory entry for a Cargo package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Advisory {
-    /// Advisory identifier (e.g. `RUSTSEC-2024-0001` or `CVE-2025-12345`).
-    pub id: String,
-    /// Affected crate name.
-    pub package: String,
-    /// Semver range describing vulnerable versions (e.g. `< 1.0.5`, `>= 0.2.0, < 0.2.4`).
-    pub affected_req: String,
-    /// Advisory severity.
-    pub severity: Severity,
-    /// Short summary.
-    pub summary: String,
-    /// Optional fixed version string.
-    #[serde(default)]
-    pub fixed_in: Option<String>,
-}
-
-/// OpenVEX-compatible status for a vulnerability statement.
+/// Status of a vulnerability in a product.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VexStatus {
-    /// Vulnerability is known not to affect the product build.
+    /// The product is not affected.
     NotAffected,
-    /// Product already includes the fix.
+    /// The product contains a fix.
     Fixed,
-    /// Product is affected and remediation is required.
+    /// The product is affected.
     Affected,
-    /// Analysis is still in progress.
+    /// Not known yet.
     UnderInvestigation,
 }
 
-/// One VEX statement tied to an advisory ID and optional package name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VexStatement {
-    /// Advisory ID (e.g. `RUSTSEC-2024-0001`).
-    pub vulnerability: String,
-    /// Optional crate name filter.
-    #[serde(default)]
-    pub package: Option<String>,
-    /// Disposition status.
-    pub status: VexStatus,
-    /// Machine-readable justification (e.g. `vulnerable_code_not_in_execute_path`).
-    #[serde(default)]
-    pub justification: Option<String>,
-    /// Human-readable engineering explanation.
-    #[serde(default)]
-    pub impact_statement: Option<String>,
+/// The reasons that OpenVEX allows for `not_affected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)] // the names are the specification's
+pub enum Justification {
+    ComponentNotPresent,
+    VulnerableCodeNotPresent,
+    VulnerableCodeNotInExecutePath,
+    VulnerableCodeCannotBeControlledByAdversary,
+    InlineMitigationsAlreadyExist,
 }
 
-/// Minimal OpenVEX-style document container.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The statement that applies to an advisory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VexAnswer {
+    /// Status given by the statement.
+    pub status: VexStatus,
+    /// Justification, explanation, or why the statement was not accepted.
+    pub reason: String,
+    /// True when the advisory needs no further action.
+    pub accepted: bool,
+}
+
+/// A checked OpenVEX document.
+#[derive(Debug, Clone)]
 pub struct VexDocument {
-    /// Optional document identifier.
+    statements: Vec<Statement>,
+}
+
+#[derive(Debug, Clone)]
+struct Statement {
+    ids: Vec<String>,
+    products: Vec<RawProduct>,
+    status: VexStatus,
+    reason: Option<String>,
+    time: DateTime<FixedOffset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDocument {
+    #[serde(rename = "@context")]
+    context: String,
+    timestamp: DateTime<FixedOffset>,
+    statements: Vec<RawStatement>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStatement {
+    vulnerability: RawVulnerability,
     #[serde(default)]
-    pub author: Option<String>,
-    /// List of vulnerability statements.
+    products: Vec<RawProduct>,
+    status: VexStatus,
+    justification: Option<Justification>,
+    impact_statement: Option<String>,
+    status_notes: Option<String>,
+    timestamp: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVulnerability {
+    name: String,
     #[serde(default)]
-    pub statements: Vec<VexStatement>,
+    aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawProduct {
+    #[serde(flatten)]
+    component: RawComponent,
+    #[serde(default)]
+    subcomponents: Vec<RawComponent>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawComponent {
+    #[serde(rename = "@id")]
+    id: Option<String>,
+    identifiers: Option<RawIdentifiers>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawIdentifiers {
+    purl: Option<String>,
+}
+
+impl RawComponent {
+    /// True if one of its package URLs is `name`, at `version` if the URL has a version.
+    fn is(&self, name: &str, version: Option<&str>) -> bool {
+        let purl = self.identifiers.as_ref().and_then(|i| i.purl.as_ref());
+        self.id.iter().chain(purl).any(|purl| {
+            let Some(rest) = purl
+                .strip_prefix("pkg:cargo/")
+                .or_else(|| purl.strip_prefix("pkg:generic/"))
+            else {
+                return false;
+            };
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let (have, at) = match rest.split_once('@') {
+                Some((have, at)) => (have, Some(at.replace("%2B", "+").replace("%2b", "+"))),
+                None => (rest, None),
+            };
+            have == name && (at.is_none() || at.as_deref() == version)
+        })
+    }
+}
+
+impl RawProduct {
+    /// A statement can be about the crate itself, or about this product and the crate as
+    /// one of its subcomponents. Without subcomponents it covers the whole product.
+    fn covers(&self, graph: &DependencyGraph, found: &AdvisoryMatch) -> bool {
+        if self.component.is(&found.package, Some(&found.version)) {
+            return true;
+        }
+        self.component
+            .is(&graph.root_name, graph.root_version.as_deref())
+            && (self.subcomponents.is_empty()
+                || self
+                    .subcomponents
+                    .iter()
+                    .any(|c| c.is(&found.package, Some(&found.version))))
+    }
 }
 
 impl VexDocument {
-    /// Loads a VEX JSON document from disk.
+    /// Loads an OpenVEX document.
     ///
     /// # Errors
-    /// Returns [`VexError`] if reading or parsing fails.
+    /// Returns [`VexError`] if the file cannot be read or breaks the specification.
     pub fn from_file(path: &Path) -> Result<Self, VexError> {
         let text = fs::read_to_string(path).map_err(|source| VexError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_json::from_str(&text).map_err(|source| VexError::Json {
+        let raw: RawDocument = serde_json::from_str(&text).map_err(|source| VexError::Json {
             path: path.to_path_buf(),
             source,
+        })?;
+        Self::check(raw).map_err(|problem| VexError::Invalid {
+            path: path.to_path_buf(),
+            problem,
         })
     }
 
-    /// Finds the most specific matching statement for `(advisory_id, package)`.
-    #[must_use]
-    pub fn find_statement(&self, advisory_id: &str, package: &str) -> Option<&VexStatement> {
-        self.statements
-            .iter()
-            .find(|s| s.vulnerability == advisory_id && s.package.as_deref() == Some(package))
-            .or_else(|| {
-                self.statements
-                    .iter()
-                    .find(|s| s.vulnerability == advisory_id && s.package.is_none())
-            })
-    }
-}
-
-/// Loads a JSON array of [`Advisory`] records from disk.
-///
-/// # Errors
-/// Returns [`VexError`] if reading or parsing fails.
-pub fn load_advisories(path: &Path) -> Result<Vec<Advisory>, VexError> {
-    let text = fs::read_to_string(path).map_err(|source| VexError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_str(&text).map_err(|source| VexError::Json {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-/// Matched advisory paired with any applicable VEX disposition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdvisoryMatch {
-    /// Advisory identifier.
-    pub advisory_id: String,
-    /// Matched crate name.
-    pub package: String,
-    /// Matched locked version.
-    pub version: String,
-    /// Severity level.
-    pub severity: Severity,
-    /// Summary text.
-    pub summary: String,
-    /// Applied VEX status, if present.
-    pub vex_status: Option<VexStatus>,
-    /// Applied justification text, if present.
-    pub justification: Option<String>,
-    /// True when this match is mitigated (`NotAffected` or `Fixed` with a justification when needed).
-    pub mitigated: bool,
-}
-
-/// Matches a dependency graph against offline advisories and VEX justifications.
-#[must_use]
-pub fn match_advisories(
-    graph: &DependencyGraph,
-    advisories: &[Advisory],
-    vex: Option<&VexDocument>,
-) -> Vec<AdvisoryMatch> {
-    let mut by_pkg: BTreeMap<&str, Vec<&Advisory>> = BTreeMap::new();
-    for adv in advisories {
-        by_pkg.entry(adv.package.as_str()).or_default().push(adv);
-    }
-
-    let mut matches = Vec::new();
-    for pkg in &graph.packages {
-        let Some(candidates) = by_pkg.get(pkg.name.as_str()) else {
-            continue;
-        };
-        let Ok(ver) = Version::parse(&pkg.version) else {
-            continue;
-        };
-        for adv in candidates {
-            let Ok(req) = VersionReq::parse(&adv.affected_req) else {
-                continue;
-            };
-            if !req.matches(&ver) {
-                continue;
+    fn check(raw: RawDocument) -> Result<Self, String> {
+        if !raw.context.starts_with("https://openvex.dev/ns") {
+            return Err(format!("unknown @context `{}`", raw.context));
+        }
+        let mut statements = Vec::new();
+        for s in raw.statements {
+            let name = &s.vulnerability.name;
+            if s.products.is_empty() {
+                return Err(format!("the statement about {name} names no product"));
             }
-            let stmt = vex.and_then(|doc| doc.find_statement(&adv.id, &pkg.name));
-            let (vex_status, justification, mitigated) = match stmt {
-                Some(s) => {
-                    let has_reason = s.justification.is_some() || s.impact_statement.is_some();
-                    let is_mitigated = match s.status {
-                        VexStatus::NotAffected => has_reason,
-                        VexStatus::Fixed => true,
-                        VexStatus::Affected | VexStatus::UnderInvestigation => false,
-                    };
-                    let reason = s
-                        .justification
-                        .clone()
-                        .or_else(|| s.impact_statement.clone());
-                    (Some(s.status), reason, is_mitigated)
+            let filled = |text: Option<String>| text.filter(|t| !t.trim().is_empty());
+            let justification = s.justification.map(|j| {
+                let text = serde_json::to_value(j).ok();
+                text.and_then(|t| t.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            });
+            let impact = filled(s.impact_statement);
+            let reason = match s.status {
+                VexStatus::NotAffected if justification.is_none() && impact.is_none() => {
+                    return Err(format!(
+                        "`not_affected` for {name} needs a justification or an impact_statement"
+                    ));
                 }
-                None => (None, None, false),
+                VexStatus::NotAffected => {
+                    let parts: Vec<String> = justification.into_iter().chain(impact).collect();
+                    Some(parts.join(": "))
+                }
+                _ => filled(s.status_notes).or(impact),
             };
-            matches.push(AdvisoryMatch {
-                advisory_id: adv.id.clone(),
-                package: pkg.name.clone(),
-                version: pkg.version.clone(),
-                severity: adv.severity,
-                summary: adv.summary.clone(),
-                vex_status,
-                justification,
-                mitigated,
+            statements.push(Statement {
+                ids: std::iter::once(s.vulnerability.name)
+                    .chain(s.vulnerability.aliases)
+                    .collect(),
+                products: s.products,
+                status: s.status,
+                reason,
+                time: s.timestamp.unwrap_or(raw.timestamp),
             });
         }
+        Ok(Self { statements })
     }
-    matches
+
+    /// The answer to an advisory. The latest statement counts, as the specification says.
+    #[must_use]
+    pub fn answer(&self, graph: &DependencyGraph, found: &AdvisoryMatch) -> Option<VexAnswer> {
+        let about = |s: &&Statement| {
+            s.ids
+                .iter()
+                .any(|id| id == &found.id || found.aliases.contains(id))
+                && s.products.iter().any(|p| p.covers(graph, found))
+        };
+        let latest = self
+            .statements
+            .iter()
+            .filter(about)
+            .max_by_key(|s| s.time)?;
+        let (accepted, fallback) = match latest.status {
+            VexStatus::NotAffected => (true, ""),
+            // The lockfile still has an affected version, so the bare word is not enough.
+            VexStatus::Fixed => (
+                latest.reason.is_some(),
+                "Cargo.lock still has an affected version: explain the fix in status_notes",
+            ),
+            VexStatus::Affected => (false, "the product is affected"),
+            VexStatus::UnderInvestigation => (false, "under investigation"),
+        };
+        Some(VexAnswer {
+            status: latest.status,
+            reason: latest.reason.clone().unwrap_or_else(|| fallback.into()),
+            accepted,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::advisory::Rating;
+    use serde_json::json;
 
-    const LOCK: &str = r#"
-version = 4
+    fn load(statements: &serde_json::Value) -> Result<VexDocument, String> {
+        let raw = json!({
+            "@context": "https://openvex.dev/ns/v0.2.0",
+            "@id": "https://example.com/vex-1",
+            "author": "Example",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "version": 1,
+            "statements": statements,
+        });
+        VexDocument::check(serde_json::from_value(raw).map_err(|e| e.to_string())?)
+    }
 
-[[package]]
-name = "crypto-demo"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-"#;
+    fn accepted(statements: &serde_json::Value) -> Option<bool> {
+        let graph = DependencyGraph::from_lock_str(
+            "version = 4\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        let found = AdvisoryMatch {
+            id: "RUSTSEC-2026-1".into(),
+            aliases: vec!["CVE-1".into()],
+            package: "crc".into(),
+            version: "3.4.0+a".into(),
+            rating: Rating::Unrated,
+            summary: String::new(),
+            dev_only: false,
+        };
+        let answer = load(statements).unwrap().answer(&graph, &found)?;
+        Some(answer.accepted)
+    }
+
+    fn statement(product: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "vulnerability": { "name": "CVE-1" },
+            "products": [product],
+            "status": "not_affected",
+            "justification": "vulnerable_code_not_in_execute_path",
+        })
+    }
 
     #[test]
-    fn flags_unmitigated_and_accepts_justified_not_affected() {
-        let graph = DependencyGraph::from_lock_str(LOCK).unwrap();
-        let adv = vec![Advisory {
-            id: "RUSTSEC-2026-0001".into(),
-            package: "crypto-demo".into(),
-            affected_req: "<0.4.0".into(),
-            severity: Severity::High,
-            summary: "timing side channel in unused helper".into(),
-            fixed_in: Some("0.4.0".into()),
-        }];
+    fn a_statement_counts_only_for_the_product_it_names() {
+        let part = |id: &str| json!([{ "@id": id }]);
+        for (product, want) in [
+            (json!({ "@id": "pkg:cargo/crc@3.4.0%2Ba" }), Some(true)),
+            (
+                json!({ "identifiers": { "purl": "pkg:cargo/crc" } }),
+                Some(true),
+            ),
+            (json!({ "@id": "pkg:cargo/demo@1.0.0" }), Some(true)),
+            (
+                json!({ "@id": "pkg:cargo/demo", "subcomponents": part("pkg:cargo/crc") }),
+                Some(true),
+            ),
+            (
+                json!({ "@id": "pkg:cargo/demo", "subcomponents": part("pkg:cargo/crc@3.3.0") }),
+                None,
+            ),
+            (json!({ "@id": "pkg:cargo/demo@0.9.0" }), None),
+            (
+                json!({ "@id": "pkg:cargo/other", "subcomponents": part("pkg:cargo/crc") }),
+                None,
+            ),
+            (json!({ "@id": "pkg:npm/crc" }), None),
+        ] {
+            assert_eq!(accepted(&json!([statement(&product)])), want, "{product}");
+        }
+    }
 
-        let raw = match_advisories(&graph, &adv, None);
-        assert_eq!(raw.len(), 1);
-        assert!(!raw[0].mitigated);
+    #[test]
+    fn the_latest_statement_counts() {
+        let product = json!({ "@id": "pkg:cargo/crc" });
+        let mut newer = statement(&product);
+        newer["status"] = json!("affected");
+        newer["timestamp"] = json!("2026-12-02T00:00:00Z");
+        assert_eq!(accepted(&json!([newer, statement(&product)])), Some(false));
+    }
 
-        let vex_without_reason = VexDocument {
-            author: Some("security@example.com".into()),
-            statements: vec![VexStatement {
-                vulnerability: "RUSTSEC-2026-0001".into(),
-                package: Some("crypto-demo".into()),
-                status: VexStatus::NotAffected,
-                justification: None,
-                impact_statement: None,
-            }],
+    #[test]
+    fn a_reason_is_required() {
+        let product = json!({ "@id": "pkg:cargo/crc" });
+        let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut s = statement(&product);
+            s.as_object_mut().unwrap().remove("justification");
+            edit(&mut s);
+            json!([s])
         };
-        assert!(!match_advisories(&graph, &adv, Some(&vex_without_reason))[0].mitigated);
+        assert!(load(&with(&|_| {}))
+            .unwrap_err()
+            .contains("needs a justification"));
+        assert!(load(&with(&|s| s["impact_statement"] = json!(" "))).is_err());
+        assert!(load(&with(&|s| s["justification"] = json!("trust me"))).is_err());
+        assert!(load(&with(&|s| s["products"] = json!([]))).is_err());
+        let impact = with(&|s| s["impact_statement"] = json!("the parser is never called"));
+        assert_eq!(accepted(&impact), Some(true));
 
-        let vex_justified = VexDocument {
-            author: Some("security@example.com".into()),
-            statements: vec![VexStatement {
-                vulnerability: "RUSTSEC-2026-0001".into(),
-                package: Some("crypto-demo".into()),
-                status: VexStatus::NotAffected,
-                justification: Some("vulnerable_code_not_in_execute_path".into()),
-                impact_statement: None,
-            }],
-        };
-        let out = match_advisories(&graph, &adv, Some(&vex_justified));
-        assert!(out[0].mitigated);
-        assert_eq!(out[0].vex_status, Some(VexStatus::NotAffected));
+        let fixed = with(&|s| s["status"] = json!("fixed"));
+        assert_eq!(accepted(&fixed), Some(false));
+        let mut explained = fixed;
+        explained[0]["status_notes"] = json!("patched in our fork");
+        assert_eq!(accepted(&explained), Some(true));
     }
 }

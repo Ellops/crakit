@@ -6,18 +6,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
-use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, Table};
+use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
+use crakit_core::advisory::AdvisoryDb;
 use crakit_core::bundle::{
     digest_file, maybe_inspect_tgwpkg, verify_bundle, write_signed_bundle, ReleaseManifest,
     ReleaseSigningKey, ReleaseVerifyingKey,
 };
 use crakit_core::lockfile::DependencyGraph;
-use crakit_core::policy::{evaluate_project, CheckStatus, Policy};
+use crakit_core::policy::{evaluate_project, CheckStatus, EvaluationReport, Policy};
 use crakit_core::report::render_markdown;
 use crakit_core::sbom::{render_sbom, SbomFormat, SbomOptions};
-use crakit_core::vex::{load_advisories, VexDocument};
+use crakit_core::vex::VexDocument;
 
 #[derive(Parser)]
 #[command(
@@ -85,7 +86,9 @@ enum Commands {
         #[arg(long)]
         timestamp: Option<String>,
     },
-    /// Evaluate CRA readiness controls, license rules, and offline OSV/VEX advisories.
+    /// Check the project: known vulnerabilities, disclosure policy, support period, release key.
+    ///
+    /// Exits with 0 when no check fails, 2 when one does, and 1 on an error.
     Check {
         /// Project directory containing `Cargo.lock`.
         #[arg(long, default_value = ".")]
@@ -93,10 +96,10 @@ enum Commands {
         /// Policy TOML path (defaults to `<project>/crakit.toml` if present).
         #[arg(long)]
         policy: Option<PathBuf>,
-        /// Offline OSV-style advisory array JSON.
+        /// OSV advisories: a JSON file, or a folder of them.
         #[arg(long)]
         advisories: Option<PathBuf>,
-        /// OpenVEX-style justification JSON.
+        /// OpenVEX document that explains advisories.
         #[arg(long)]
         vex: Option<PathBuf>,
         /// Optional Markdown report output path.
@@ -123,18 +126,18 @@ enum Commands {
         /// Optional policy TOML file.
         #[arg(long)]
         policy: Option<PathBuf>,
-        /// Optional offline advisory JSON file.
+        /// OSV advisories: a JSON file, or a folder of them.
         #[arg(long)]
         advisories: Option<PathBuf>,
-        /// Optional VEX justification JSON file.
+        /// OpenVEX document that explains advisories.
         #[arg(long)]
         vex: Option<PathBuf>,
         /// Optional hardware revision code.
         #[arg(long)]
         hw_rev: Option<u16>,
-        /// Optional support end date (`YYYY-MM-DD`).
+        /// Last day of security updates (`YYYY-MM-DD`), instead of the one in `crakit.toml`.
         #[arg(long)]
-        support_until: Option<String>,
+        support_until: Option<NaiveDate>,
         /// Optional git commit SHA string.
         #[arg(long)]
         git_commit: Option<String>,
@@ -186,12 +189,8 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     .unwrap_or("product")
                     .to_string()
             });
-            let today = Utc::now().date_naive();
-            let support_end =
-                NaiveDate::from_ymd_opt(today.year() + 5, today.month(), today.day().min(28))
-                    .unwrap_or(today);
-            let content = Policy::starter_toml(&name, &support_end.format("%Y-%m-%d").to_string());
-            fs::write(&target, content).map_err(|e| format!("write {}: {e}", target.display()))?;
+            fs::write(&target, Policy::starter_toml(&name))
+                .map_err(|e| format!("write {}: {e}", target.display()))?;
             println!("wrote {}", target.display());
             Ok(ExitCode::SUCCESS)
         }
@@ -252,22 +251,13 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             json,
         } => {
             let (graph, pol) = load_project(&project, policy.as_deref())?;
-            let adv = match advisories {
-                Some(p) => load_advisories(&p).map_err(|e| e.to_string())?,
-                None => Vec::new(),
-            };
-            let vex_doc = match vex {
-                Some(p) => Some(VexDocument::from_file(&p).map_err(|e| e.to_string())?),
-                None => None,
-            };
-            let eval = evaluate_project(
+            let eval = evaluate(
                 &project,
                 &graph,
                 &pol,
-                &adv,
-                vex_doc.as_ref(),
-                Utc::now().date_naive(),
-            );
+                advisories.as_deref(),
+                vex.as_deref(),
+            )?;
             if let Some(report_path) = report {
                 fs::write(&report_path, render_markdown(&eval)).map_err(|e| e.to_string())?;
             }
@@ -300,29 +290,19 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 "the workspace members have different versions: set `version` in crakit.toml",
             )?;
             if support_until.is_some() {
-                pol.support_until.clone_from(&support_until);
+                pol.support_until = support_until;
             }
             let key_hex =
                 fs::read_to_string(&key).map_err(|e| format!("read key {}: {e}", key.display()))?;
             let signing_key = ReleaseSigningKey::from_hex(&key_hex).map_err(|e| e.to_string())?;
 
-            let adv = match advisories {
-                Some(p) => load_advisories(&p).map_err(|e| e.to_string())?,
-                None => Vec::new(),
-            };
-            let vex_doc = match vex.as_deref() {
-                Some(p) => Some(VexDocument::from_file(p).map_err(|e| e.to_string())?),
-                None => None,
-            };
-
-            let eval = evaluate_project(
+            let eval = evaluate(
                 &project,
                 &graph,
                 &pol,
-                &adv,
-                vex_doc.as_ref(),
-                Utc::now().date_naive(),
-            );
+                advisories.as_deref(),
+                vex.as_deref(),
+            )?;
             fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
@@ -374,7 +354,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 version,
                 supplier: pol.supplier,
                 hw_rev,
-                support_until: pol.support_until,
+                support_until: pol.support_until.map(|d| d.to_string()),
                 security_contact: pol.security_contact,
                 git_commit,
                 created_at: now,
@@ -450,6 +430,31 @@ fn sbom_timestamp(fallback: Option<String>) -> Result<Option<String>, String> {
     Ok(Some(date.to_rfc3339_opts(SecondsFormat::Secs, true)))
 }
 
+fn evaluate(
+    project: &Path,
+    graph: &DependencyGraph,
+    policy: &Policy,
+    advisories: Option<&Path>,
+    vex: Option<&Path>,
+) -> Result<EvaluationReport, String> {
+    let advisories = advisories
+        .map(AdvisoryDb::load)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let vex = vex
+        .map(VexDocument::from_file)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    Ok(evaluate_project(
+        project,
+        graph,
+        policy,
+        advisories.as_ref(),
+        vex.as_ref(),
+        Utc::now().date_naive(),
+    ))
+}
+
 fn load_policy(
     project: &Path,
     explicit: Option<&Path>,
@@ -462,17 +467,15 @@ fn load_policy(
     if default_path.is_file() {
         Policy::from_file(&default_path).map_err(|e| e.to_string())
     } else {
-        Ok(Policy {
-            product: graph.root_name.clone(),
-            ..Policy::default()
-        })
+        Ok(Policy::new(graph.root_name.clone()))
     }
 }
 
-fn print_eval_table(eval: &crakit_core::policy::EvaluationReport) {
+fn print_eval_table(eval: &EvaluationReport) {
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    table.set_header(vec!["Control", "Check", "Status", "Details"]);
+    table.set_content_arrangement(ContentArrangement::Dynamic);
+    table.set_header(vec!["Check", "CRA", "Result", "Details"]);
     for c in &eval.controls {
         let (label, color) = match c.status {
             CheckStatus::Pass => ("PASS", Color::Green),
@@ -480,19 +483,19 @@ fn print_eval_table(eval: &crakit_core::policy::EvaluationReport) {
             CheckStatus::Fail => ("FAIL", Color::Red),
         };
         table.add_row(vec![
-            Cell::new(&c.id),
-            Cell::new(&c.title),
+            Cell::new(c.title),
+            Cell::new(c.reference),
             Cell::new(label).fg(color),
             Cell::new(&c.detail),
         ]);
     }
     println!(
-        "{} — {} packages ({} external)",
+        "{}: {} packages ({} external)",
         eval.product, eval.package_count, eval.external_count
     );
     println!("{table}");
     println!(
-        "Verdict: {} ({} fail, {} warn)",
+        "Result: {} ({} failed, {} warnings)",
         if eval.passed { "PASS" } else { "FAIL" },
         eval.fail_count(),
         eval.warn_count()

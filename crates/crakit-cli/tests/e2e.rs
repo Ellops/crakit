@@ -171,7 +171,9 @@ fn check_fails_on_blocking_advisory_until_vex_mitigates() {
     let adv_path = tmp.path().join("osv.json");
     fs::write(
         &adv_path,
-        r#"[{"id":"RUSTSEC-2026-9999","package":"crc","affected_req":"<4.0.0","severity":"HIGH","summary":"test flaw"}]"#,
+        r#"{"id":"RUSTSEC-2026-9999","modified":"2026-12-01T00:00:00Z","aliases":["CVE-2026-1"],
+"affected":[{"package":{"ecosystem":"crates.io","name":"crc"},
+"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"4.0.0"}]}]}]}"#,
     )
     .unwrap();
     let failed = crakit()
@@ -186,7 +188,11 @@ fn check_fails_on_blocking_advisory_until_vex_mitigates() {
     let vex_path = tmp.path().join("vex.json");
     fs::write(
         &vex_path,
-        r#"{"statements":[{"vulnerability":"RUSTSEC-2026-9999","package":"crc","status":"not_affected","justification":"vulnerable_code_not_in_execute_path"}]}"#,
+        r#"{"@context":"https://openvex.dev/ns/v0.2.0","@id":"https://example.com/vex-1",
+"author":"Example","timestamp":"2026-12-02T00:00:00Z","version":1,
+"statements":[{"vulnerability":{"name":"CVE-2026-1"},
+"products":[{"@id":"pkg:cargo/demo-fw@1.2.3","subcomponents":[{"@id":"pkg:cargo/crc@3.4.0"}]}],
+"status":"not_affected","justification":"vulnerable_code_not_in_execute_path"}]}"#,
     )
     .unwrap();
     let passed = crakit()

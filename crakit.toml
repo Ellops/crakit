@@ -1,15 +1,5 @@
-# crakit EU Cyber Resilience Act (CRA) release policy
+# Settings for `crakit check` on this repository.
 product = "crakit"
 supplier = "Ewerton Vasconcelos Lopes"
-security_contact = "ewerton.va.lopes@gmail.com"
-support_until = "2029-12-31"
-
-require_security_md = true
-require_lockfile = true
-require_signed_releases = true
-
-# Unmitigated advisories at or above this severity fail `crakit check`:
-fail_on_severity = "HIGH"
-
-denied_licenses = ["GPL-3.0-only", "AGPL-3.0-only"]
-allowed_licenses = []
+security_contact = "https://github.com/Ellops/crakit/security/advisories/new"
+fail_on_severity = "MEDIUM"
