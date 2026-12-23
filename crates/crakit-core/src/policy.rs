@@ -7,7 +7,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Months, NaiveDate};
+use jiff::civil::Date;
+use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -17,7 +18,7 @@ use crate::lockfile::DependencyGraph;
 use crate::vex::{VexAnswer, VexDocument};
 
 /// Shortest support period in Art. 13(8), unless the product is used for less time.
-const SUPPORT_MONTHS: Months = Months::new(5 * 12);
+const SUPPORT_YEARS: i64 = 5;
 /// Age at which a copy of the advisories is reported as old.
 const STALE_DAYS: i64 = 30;
 /// Where GitHub looks for a security policy.
@@ -65,10 +66,10 @@ pub struct Policy {
     /// First day the product was on the market (`YYYY-MM-DD`). The support period starts
     /// here.
     #[serde(default)]
-    pub placed_on_market: Option<NaiveDate>,
+    pub placed_on_market: Option<Date>,
     /// Last day of security updates (`YYYY-MM-DD`).
     #[serde(default)]
-    pub support_until: Option<NaiveDate>,
+    pub support_until: Option<Date>,
     /// Why support lasts less than five years, if it does.
     #[serde(default)]
     pub short_support_reason: Option<String>,
@@ -227,7 +228,7 @@ pub struct EvaluationReport {
     /// Product name.
     pub product: String,
     /// Day of the check. Dates and advisories are compared with it.
-    pub date: NaiveDate,
+    pub date: Date,
     /// Number of locked packages.
     pub package_count: usize,
     /// How many of them are not local.
@@ -268,7 +269,7 @@ pub fn evaluate_project(
     policy: &Policy,
     advisories: Option<&AdvisoryDb>,
     vex: Option<&VexDocument>,
-    today: NaiveDate,
+    today: Date,
 ) -> EvaluationReport {
     let findings = find_advisories(graph, policy, advisories, vex);
     let controls: Vec<ControlResult> = [
@@ -360,7 +361,7 @@ fn find_advisories(
 fn check_advisories(
     advisories: Option<&AdvisoryDb>,
     findings: &[AdvisoryFinding],
-    today: NaiveDate,
+    today: Date,
 ) -> Outcome {
     let Some(db) = advisories else {
         return (
@@ -392,7 +393,7 @@ fn check_advisories(
         parts.push("no advisory applies".to_string());
     }
     let newest = match db.newest {
-        Some(date) if (today - date).num_days() > STALE_DAYS => {
+        Some(date) if date.saturating_add(STALE_DAYS.days()) < today => {
             status = status.max(CheckStatus::Warn);
             format!("newest from {date}, get a newer copy")
         }
@@ -427,7 +428,7 @@ fn check_disclosure(project_dir: &Path, policy: &Policy) -> Outcome {
     }
 }
 
-fn check_support(policy: &Policy, today: NaiveDate) -> Outcome {
+fn check_support(policy: &Policy, today: Date) -> Outcome {
     let Some(end) = policy.support_until else {
         return (
             CheckStatus::Warn,
@@ -439,8 +440,8 @@ fn check_support(policy: &Policy, today: NaiveDate) -> Outcome {
     }
     let start = policy.placed_on_market.unwrap_or(today);
     let long_enough = start
-        .checked_add_months(SUPPORT_MONTHS)
-        .is_some_and(|five_years| end >= five_years);
+        .checked_add(SUPPORT_YEARS.years())
+        .is_ok_and(|five_years| end >= five_years);
     if long_enough {
         return (CheckStatus::Pass, format!("security updates until {end}"));
     }
@@ -496,7 +497,7 @@ mod tests {
 
     const TODAY: &str = "2026-12-20";
 
-    fn day(text: &str) -> NaiveDate {
+    fn day(text: &str) -> Date {
         text.parse().unwrap()
     }
 

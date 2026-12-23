@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,8 +61,7 @@ pub enum Severity {
 }
 
 /// What an advisory says about how serious it is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rating {
     /// Not a vulnerability as such: `unmaintained`, `unsound` or `notice`.
     Informational(String),
@@ -103,6 +104,12 @@ impl std::fmt::Display for Rating {
             Self::Rated(severity) => write!(f, "{}", format!("{severity:?}").to_uppercase()),
             Self::Unrated => f.write_str("not rated"),
         }
+    }
+}
+
+impl Serialize for Rating {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -186,7 +193,7 @@ pub struct AdvisoryDb {
     /// Number of records that name a crates.io crate and were not withdrawn.
     pub records: usize,
     /// When the newest record was last changed.
-    pub newest: Option<NaiveDate>,
+    pub newest: Option<Date>,
 }
 
 /// An advisory that applies to a locked package.
@@ -302,9 +309,8 @@ impl AdvisoryDb {
         }
         if relevant {
             self.records += 1;
-            let changed = DateTime::parse_from_rfc3339(&record.modified)
-                .ok()
-                .map(|d| d.with_timezone(&Utc).date_naive());
+            let changed = record.modified.parse::<Timestamp>().ok();
+            let changed = changed.map(|t| TimeZone::UTC.to_datetime(t).date());
             self.newest = self.newest.max(changed);
         }
     }

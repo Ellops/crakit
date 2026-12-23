@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use crakit_core::advisory::AdvisoryDb;
@@ -21,6 +20,9 @@ use crakit_core::report::render_markdown;
 use crakit_core::sbom::{render_sbom, SbomFormat, SbomOptions};
 use crakit_core::tgwpkg::inspect_tgwpkg;
 use crakit_core::vex::VexDocument;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 
 #[derive(Parser)]
 #[command(
@@ -155,7 +157,7 @@ struct BundleArgs {
     hw_rev: Option<u16>,
     /// Last day of security updates (`YYYY-MM-DD`), instead of the one in `crakit.toml`.
     #[arg(long)]
-    support_until: Option<NaiveDate>,
+    support_until: Option<Date>,
     /// Git commit of the release.
     #[arg(long)]
     git_commit: Option<String>,
@@ -355,7 +357,9 @@ fn bundle(args: BundleArgs) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(2));
     }
 
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let now = Timestamp::from_second(Timestamp::now().as_second())
+        .map_err(|e| e.to_string())?
+        .to_string();
     let opts = SbomOptions {
         timestamp: sbom_timestamp(Some(now.clone()))?,
         supplier: policy.supplier.clone(),
@@ -486,9 +490,9 @@ fn sbom_timestamp(fallback: Option<String>) -> Result<Option<String>, String> {
         .trim()
         .parse()
         .ok()
-        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .and_then(|secs| Timestamp::from_second(secs).ok())
         .ok_or_else(|| format!("SOURCE_DATE_EPOCH is not a Unix time: `{raw}`"))?;
-    Ok(Some(date.to_rfc3339_opts(SecondsFormat::Secs, true)))
+    Ok(Some(date.to_string()))
 }
 
 fn evaluate(
@@ -512,7 +516,7 @@ fn evaluate(
         policy,
         advisories.as_ref(),
         vex.as_ref(),
-        Utc::now().date_naive(),
+        TimeZone::UTC.to_datetime(Timestamp::now()).date(),
     ))
 }
 

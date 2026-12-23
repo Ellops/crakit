@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -94,14 +94,14 @@ struct Statement {
     products: Vec<RawProduct>,
     status: VexStatus,
     reason: Option<String>,
-    time: DateTime<FixedOffset>,
+    time: Timestamp,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawDocument {
     #[serde(rename = "@context")]
     context: String,
-    timestamp: DateTime<FixedOffset>,
+    timestamp: Timestamp,
     statements: Vec<RawStatement>,
 }
 
@@ -114,7 +114,7 @@ struct RawStatement {
     justification: Option<Justification>,
     impact_statement: Option<String>,
     status_notes: Option<String>,
-    timestamp: Option<DateTime<FixedOffset>>,
+    timestamp: Option<Timestamp>,
 }
 
 #[derive(Debug, Deserialize)]
