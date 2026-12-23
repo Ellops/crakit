@@ -62,16 +62,15 @@ fn self_lockfile_produces_valid_cyclonedx_and_spdx() {
     assert!(graph.workspace_members.contains(&"crakit-cli".to_string()));
 
     let cdx = build_cyclonedx(&graph, &SbomOptions::default());
-    assert_eq!(
-        cdx["components"].as_array().unwrap().len(),
-        graph.packages.len()
+    let shipped = graph.shipped().count();
+    assert!(
+        shipped < graph.packages.len(),
+        "proptest is used only by tests"
     );
+    assert_eq!(cdx["components"].as_array().unwrap().len(), shipped);
 
     let spdx = build_spdx(&graph, &SbomOptions::default());
-    assert_eq!(
-        spdx["packages"].as_array().unwrap().len(),
-        graph.packages.len() + 1
-    );
+    assert_eq!(spdx["packages"].as_array().unwrap().len(), shipped + 1);
 }
 
 #[test]

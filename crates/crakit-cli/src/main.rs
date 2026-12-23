@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, Table};
 use crakit_core::bundle::{
@@ -66,7 +66,7 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Generate a deterministic CycloneDX 1.5 or SPDX 2.3 JSON SBOM from `Cargo.lock`.
+    /// Generate a reproducible CycloneDX 1.6 or SPDX 2.3 JSON SBOM from `Cargo.lock`.
     Sbom {
         /// Project directory containing `Cargo.lock` (and optionally `Cargo.toml`).
         #[arg(long, default_value = ".")]
@@ -77,10 +77,11 @@ enum Commands {
         /// Output JSON path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Optional supplier name.
+        /// Supplier name (default: `supplier` in `crakit.toml`).
         #[arg(long)]
         supplier: Option<String>,
-        /// Optional RFC 3339 timestamp (omitted by default for byte-reproducible output).
+        /// RFC 3339 timestamp. Default: `SOURCE_DATE_EPOCH` if set, otherwise none, so the
+        /// output is the same on every run.
         #[arg(long)]
         timestamp: Option<String>,
     },
@@ -175,8 +176,11 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     target.display()
                 ));
             }
+            fs::create_dir_all(&project).map_err(|e| format!("create dir: {e}"))?;
             let name = product.unwrap_or_else(|| {
-                project
+                // `.` has no name of its own, so ask for the full path.
+                fs::canonicalize(&project)
+                    .unwrap_or_else(|_| project.clone())
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("product")
@@ -187,7 +191,6 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 NaiveDate::from_ymd_opt(today.year() + 5, today.month(), today.day().min(28))
                     .unwrap_or(today);
             let content = Policy::starter_toml(&name, &support_end.format("%Y-%m-%d").to_string());
-            fs::create_dir_all(&project).map_err(|e| format!("create dir: {e}"))?;
             fs::write(&target, content).map_err(|e| format!("write {}: {e}", target.display()))?;
             println!("wrote {}", target.display());
             Ok(ExitCode::SUCCESS)
@@ -215,11 +218,10 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             supplier,
             timestamp,
         } => {
-            let graph = DependencyGraph::from_project_dir(&project).map_err(|e| e.to_string())?;
+            let (graph, pol) = load_project(&project, None)?;
             let opts = SbomOptions {
-                timestamp,
-                supplier,
-                tool_version: None,
+                timestamp: sbom_timestamp(timestamp)?,
+                supplier: supplier.or_else(|| pol.supplier.clone()),
             };
             let doc = render_sbom(&graph, format.into(), &opts);
             let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
@@ -231,9 +233,10 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 }
                 fs::write(&path, format!("{text}\n")).map_err(|e| e.to_string())?;
                 println!(
-                    "wrote {} ({} packages)",
+                    "wrote {} ({} packages; {} used only by tests left out)",
                     path.display(),
-                    graph.packages.len()
+                    graph.shipped().count(),
+                    graph.packages.len() - graph.shipped().count()
                 );
             } else {
                 println!("{text}");
@@ -248,8 +251,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             report,
             json,
         } => {
-            let graph = DependencyGraph::from_project_dir(&project).map_err(|e| e.to_string())?;
-            let pol = load_policy(&project, policy.as_deref(), &graph)?;
+            let (graph, pol) = load_project(&project, policy.as_deref())?;
             let adv = match advisories {
                 Some(p) => load_advisories(&p).map_err(|e| e.to_string())?,
                 None => Vec::new(),
@@ -293,8 +295,10 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             support_until,
             git_commit,
         } => {
-            let graph = DependencyGraph::from_project_dir(&project).map_err(|e| e.to_string())?;
-            let mut pol = load_policy(&project, policy.as_deref(), &graph)?;
+            let (graph, mut pol) = load_project(&project, policy.as_deref())?;
+            let version = graph.root_version.clone().ok_or(
+                "the workspace members have different versions: set `version` in crakit.toml",
+            )?;
             if support_until.is_some() {
                 pol.support_until.clone_from(&support_until);
             }
@@ -320,6 +324,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 Utc::now().date_naive(),
             );
             fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
+            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
             let artifact_name = artifact
                 .file_name()
@@ -330,9 +335,8 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             fs::copy(&artifact, &bundle_artifact).map_err(|e| format!("copy artifact: {e}"))?;
 
             let opts = SbomOptions {
-                timestamp: None,
+                timestamp: sbom_timestamp(Some(now.clone()))?,
                 supplier: pol.supplier.clone(),
-                tool_version: None,
             };
             let cdx_path = out.join("sbom.cyclonedx.json");
             let spdx_path = out.join("sbom.spdx.json");
@@ -367,13 +371,13 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             let manifest = ReleaseManifest {
                 schema_version: 1,
                 product: pol.product,
-                version: graph.root_version,
+                version,
                 supplier: pol.supplier,
                 hw_rev,
                 support_until: pol.support_until,
                 security_contact: pol.security_contact,
                 git_commit,
-                created_at: Utc::now().to_rfc3339(),
+                created_at: now,
                 signing_pubkey_hex: signing_key.verifying_key().to_hex(),
                 tgwpkg,
                 files,
@@ -418,6 +422,32 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Reads the project and its policy. The policy names a workspace that has no root package.
+fn load_project(
+    project: &Path,
+    policy: Option<&Path>,
+) -> Result<(DependencyGraph, Policy), String> {
+    let mut graph = DependencyGraph::from_project_dir(project).map_err(|e| e.to_string())?;
+    let policy = load_policy(project, policy, &graph)?;
+    graph.name_workspace(&policy.product, policy.version.as_deref());
+    Ok((graph, policy))
+}
+
+/// `SOURCE_DATE_EPOCH` is the usual way to ask for reproducible dates
+/// (<https://reproducible-builds.org/specs/source-date-epoch/>).
+fn sbom_timestamp(fallback: Option<String>) -> Result<Option<String>, String> {
+    let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH") else {
+        return Ok(fallback);
+    };
+    let date = raw
+        .trim()
+        .parse()
+        .ok()
+        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .ok_or_else(|| format!("SOURCE_DATE_EPOCH is not a Unix time: `{raw}`"))?;
+    Ok(Some(date.to_rfc3339_opts(SecondsFormat::Secs, true)))
 }
 
 fn load_policy(

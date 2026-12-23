@@ -1,13 +1,13 @@
-//! Pure-Rust parser for `Cargo.lock` (v3 and v4) and workspace `Cargo.toml` manifests.
+//! Parser for `Cargo.lock` (v3 and v4) and the `Cargo.toml` files of the local crates.
 //!
-//! Reads the lockfile directly instead of shelling out to `cargo metadata`, so SBOM
-//! generation and CRA checks work offline without invoking the Rust compiler.
+//! Reads the files directly instead of running `cargo metadata`, so it works without a
+//! Rust toolchain and without network access.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use thiserror::Error;
 
 /// Errors raised while reading a Cargo project's manifest or lockfile.
@@ -32,36 +32,77 @@ pub enum LockfileError {
         source: toml::de::Error,
     },
     /// No `Cargo.lock` was found in the project root.
-    #[error("missing Cargo.lock in {0}; run `cargo generate-lockfile` first")]
+    #[error("no Cargo.lock in {0}: pass the workspace root, or run `cargo generate-lockfile`")]
     MissingLockfile(PathBuf),
     /// Lockfile format version is not supported.
     #[error("unsupported Cargo.lock version {0}; supported versions are 3 and 4")]
     UnsupportedVersion(u32),
+    /// Lockfile without a version line, which means format 1 or 2.
+    #[error(
+        "Cargo.lock has no `version` line (format 1 or 2, which can lack checksums); \
+         update it with a current `cargo generate-lockfile`"
+    )]
+    LegacyVersion,
+    /// A dependency entry points to a package that the lockfile does not contain.
+    #[error(
+        "Cargo.lock is damaged: `{package}` depends on `{dependency}`, which it does not list"
+    )]
+    UnknownDependency {
+        /// Package with the entry.
+        package: String,
+        /// The entry that could not be resolved.
+        dependency: String,
+    },
+    /// The root package is not in the lockfile.
+    #[error("Cargo.lock does not list `{0}` from Cargo.toml: it is out of date")]
+    RootNotLocked(String),
+    /// A `workspace.members` pattern is not valid.
+    #[error("invalid workspace member pattern `{0}`")]
+    MemberPattern(String),
 }
 
+/// Source values that mean crates.io.
+const CRATES_IO: [&str; 2] = [
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+];
+
 /// Source origin of a locked crate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageSource {
-    /// Published registry crate (e.g. `crates.io`).
+    /// Crate published on crates.io.
+    CratesIo,
+    /// Crate from another registry, with its index address.
     Registry(String),
-    /// Git repository dependency.
+    /// Git repository dependency, as `git+<url>@<commit>`.
     Git(String),
-    /// Local workspace or path dependency with no external source URL.
+    /// Workspace member or path dependency.
     Local,
 }
 
 impl PackageSource {
-    /// Returns the raw source URI if external.
-    #[must_use]
-    pub fn uri(&self) -> Option<&str> {
-        match self {
-            Self::Registry(s) | Self::Git(s) => Some(s.as_str()),
-            Self::Local => None,
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            None => Self::Local,
+            Some(s) if CRATES_IO.contains(&s) => Self::CratesIo,
+            Some(s) if s.starts_with("git+") => {
+                let (address, commit) = s.split_once('#').unwrap_or((s, ""));
+                let address = address.split('?').next().unwrap_or(address);
+                if commit.is_empty() {
+                    Self::Git(address.to_string())
+                } else {
+                    Self::Git(format!("{address}@{commit}"))
+                }
+            }
+            Some(s) => Self::Registry(
+                s.trim_start_matches("registry+")
+                    .trim_start_matches("sparse+")
+                    .to_string(),
+            ),
         }
     }
 
-    /// True when the package originates from the local workspace / filesystem.
+    /// True for workspace members and path dependencies.
     #[must_use]
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::Local)
@@ -69,7 +110,7 @@ impl PackageSource {
 }
 
 /// A resolved package entry from `Cargo.lock`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedPackage {
     /// Crate name.
     pub name: String,
@@ -77,114 +118,125 @@ pub struct LockedPackage {
     pub version: String,
     /// Package origin.
     pub source: PackageSource,
-    /// SHA-256 checksum recorded by Cargo (if registry-sourced).
+    /// SHA-256 of the `.crate` file, recorded by Cargo for registry crates.
     pub checksum: Option<String>,
-    /// Declared license expression (populated for workspace members from `Cargo.toml`).
+    /// Declared license expression (local crates only, from their `Cargo.toml`).
     pub license: Option<String>,
-    /// Optional description (populated for workspace members from `Cargo.toml`).
+    /// Description (local crates only, from their `Cargo.toml`).
     pub description: Option<String>,
-    /// Optional repository URL (populated for workspace members from `Cargo.toml`).
+    /// Repository URL (local crates only, from their `Cargo.toml`).
     pub repository: Option<String>,
-    /// Resolved dependency IDs matching [`LockedPackage::key`].
+    /// Keys ([`LockedPackage::key`]) of the packages it needs to build or run.
     pub dependencies: Vec<String>,
+    /// Keys of packages that only its tests, examples and benchmarks need.
+    pub dev_dependencies: Vec<String>,
+    /// True when it is reachable only through `[dev-dependencies]`, so it is not part of
+    /// the product.
+    pub dev_only: bool,
 }
 
 impl LockedPackage {
-    /// Stable canonical identifier used internally for graph edges.
+    /// Stable identifier used for graph edges.
     #[must_use]
     pub fn key(&self) -> String {
+        let origin = match &self.source {
+            PackageSource::CratesIo => "crates.io",
+            PackageSource::Registry(s) | PackageSource::Git(s) => s,
+            PackageSource::Local => "local",
+        };
+        format!("{}@{} ({origin})", self.name, self.version)
+    }
+
+    /// Package URL (`purl`).
+    #[must_use]
+    pub fn purl(&self) -> String {
+        let base = format!(
+            "pkg:cargo/{}@{}",
+            self.name,
+            percent_encode(&self.version, b":")
+        );
         match &self.source {
-            PackageSource::Registry(s) | PackageSource::Git(s) => {
-                format!("{}@{} ({s})", self.name, self.version)
+            PackageSource::CratesIo | PackageSource::Local => base,
+            PackageSource::Registry(s) => {
+                format!("{base}?repository_url={}", percent_encode(s, b":/"))
             }
-            PackageSource::Local => format!("{}@{} (local)", self.name, self.version),
+            PackageSource::Git(s) => format!("{base}?vcs_url={}", percent_encode(s, b":/")),
         }
     }
 
-    /// RFC-style Package URL (`purl`) for Cargo packages.
+    /// Address the exact source can be downloaded from, if the lockfile tells.
     #[must_use]
-    pub fn purl(&self) -> String {
+    pub fn download_url(&self) -> Option<String> {
         match &self.source {
-            PackageSource::Registry(s) if s.contains("crates.io-index") => {
-                format!("pkg:cargo/{}@{}", self.name, self.version)
-            }
-            PackageSource::Registry(s) => {
-                format!(
-                    "pkg:cargo/{}@{}?repository_url={}",
-                    self.name,
-                    self.version,
-                    percent_encode_query(s)
-                )
-            }
-            PackageSource::Git(s) => {
-                format!(
-                    "pkg:cargo/{}@{}?vcs_url={}",
-                    self.name,
-                    self.version,
-                    percent_encode_query(s)
-                )
-            }
-            PackageSource::Local => format!("pkg:cargo/{}@{}", self.name, self.version),
+            PackageSource::CratesIo => Some(format!(
+                "https://static.crates.io/crates/{0}/{0}-{1}.crate",
+                self.name,
+                percent_encode(&self.version, b"")
+            )),
+            PackageSource::Git(s) => Some(s.clone()),
+            PackageSource::Registry(_) | PackageSource::Local => None,
         }
     }
 }
 
-/// Complete deterministic dependency graph for a Cargo project or workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Dependency graph of a Cargo package or workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyGraph {
     /// Lockfile format version (3 or 4).
     pub lock_version: u32,
-    /// Root package name (workspace name or directory name if virtual workspace).
+    /// Name of the product: the root package, or the workspace folder if there is none.
     pub root_name: String,
-    /// Root package version (`0.0.0` if virtual workspace without a version).
-    pub root_version: String,
+    /// Version of the product. `None` when the workspace members have different versions.
+    pub root_version: Option<String>,
     /// Root license expression when declared.
     pub root_license: Option<String>,
-    /// Sorted list of local workspace member names.
+    /// Key of the root package. `None` for a workspace with several members and no root.
+    pub root_key: Option<String>,
+    /// Sorted list of local crate names.
     pub workspace_members: Vec<String>,
     /// Sorted list of all locked packages.
     pub packages: Vec<LockedPackage>,
 }
 
 impl DependencyGraph {
-    /// Loads a [`DependencyGraph`] from a project directory containing `Cargo.lock`
-    /// and (optionally) `Cargo.toml`.
+    /// Loads the graph from a project directory with `Cargo.lock` and (optionally)
+    /// `Cargo.toml`.
     ///
     /// # Errors
-    /// Returns [`LockfileError`] if the lockfile is missing, unsupported, or invalid TOML.
+    /// Returns [`LockfileError`] if a file cannot be read or parsed, or if the lockfile is
+    /// missing, unsupported, damaged or out of date.
     pub fn from_project_dir(project_dir: &Path) -> Result<Self, LockfileError> {
         let lock_path = project_dir.join("Cargo.lock");
         if !lock_path.exists() {
             return Err(LockfileError::MissingLockfile(project_dir.to_path_buf()));
         }
+        let mut graph = parse_cargo_lock(&read_to_string(&lock_path)?, &lock_path)?;
         let manifest_path = project_dir.join("Cargo.toml");
-        let manifest_meta = if manifest_path.exists() {
-            Some(read_manifest_metadata(&manifest_path)?)
-        } else {
-            None
-        };
-        let lock_text = read_to_string(&lock_path)?;
-        let mut graph = parse_cargo_lock(&lock_text, &lock_path)?;
-
-        if let Some(meta) = manifest_meta {
-            enrich_with_manifest(&mut graph, project_dir, &meta)?;
-        }
-        if graph.root_name.is_empty() {
-            graph.root_name = project_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+        if manifest_path.exists() {
+            let manifest = read_manifest(&manifest_path)?;
+            let locals = read_local_crates(project_dir, &manifest)?;
+            graph.apply_manifests(project_dir, &manifest, &locals)?;
         }
         Ok(graph)
     }
 
-    /// Parses a `Cargo.lock` string directly without reading `Cargo.toml`.
+    /// Parses a `Cargo.lock` string without reading any `Cargo.toml`.
     ///
     /// # Errors
-    /// Returns [`LockfileError`] if the lockfile TOML is invalid or its version is unsupported.
+    /// Returns [`LockfileError`] if the lockfile is invalid or its version is unsupported.
     pub fn from_lock_str(lock_text: &str) -> Result<Self, LockfileError> {
         parse_cargo_lock(lock_text, Path::new("Cargo.lock"))
+    }
+
+    /// Names the product of a workspace that has no root package. The folder name is only a
+    /// guess, and it can differ between two checkouts of the same code.
+    pub fn name_workspace(&mut self, product: &str, version: Option<&str>) {
+        if self.root_key.is_none() {
+            self.root_name = product.to_string();
+            if let Some(version) = version {
+                self.root_version = Some(version.to_string());
+            }
+        }
     }
 
     /// Finds all locked packages whose name matches `name`.
@@ -193,7 +245,12 @@ impl DependencyGraph {
         self.packages.iter().filter(|p| p.name == name).collect()
     }
 
-    /// Count of external (non-local) dependencies.
+    /// Packages that are part of the product (all but the test-only ones).
+    pub fn shipped(&self) -> impl Iterator<Item = &LockedPackage> {
+        self.packages.iter().filter(|p| !p.dev_only)
+    }
+
+    /// Count of external (non-local) packages.
     #[must_use]
     pub fn external_count(&self) -> usize {
         self.packages
@@ -202,13 +259,80 @@ impl DependencyGraph {
             .count()
     }
 
-    /// Count of unique licenses recorded on packages.
-    #[must_use]
-    pub fn known_licenses(&self) -> BTreeSet<String> {
-        self.packages
+    fn apply_manifests(
+        &mut self,
+        project_dir: &Path,
+        manifest: &RawManifest,
+        locals: &BTreeMap<String, LocalCrate>,
+    ) -> Result<(), LockfileError> {
+        for pkg in self.packages.iter_mut().filter(|p| p.source.is_local()) {
+            let Some(local) = locals.get(&pkg.name) else {
+                continue; // no manifest found: its dependencies all count as shipped
+            };
+            pkg.license.clone_from(&local.license);
+            pkg.description.clone_from(&local.description);
+            pkg.repository.clone_from(&local.repository);
+            let (dev, needed) =
+                std::mem::take(&mut pkg.dependencies)
+                    .into_iter()
+                    .partition(|key| {
+                        let name = key.split('@').next().unwrap_or(key);
+                        local.dev.contains(name) && !local.needed.contains(name)
+                    });
+            pkg.dependencies = needed;
+            pkg.dev_dependencies = dev;
+        }
+        self.mark_dev_only();
+
+        if let Some(name) = manifest.package.as_ref().and_then(|p| p.name.as_ref()) {
+            let root = self
+                .packages
+                .iter()
+                .find(|p| p.source.is_local() && &p.name == name)
+                .ok_or_else(|| LockfileError::RootNotLocked(name.clone()))?;
+            self.root_name.clone_from(name);
+            self.root_version = Some(root.version.clone());
+            self.root_license.clone_from(&root.license);
+            self.root_key = Some(root.key());
+        } else if let Some(key) = &self.root_key {
+            let root = self.packages.iter().find(|p| &p.key() == key);
+            self.root_license = root.and_then(|p| p.license.clone());
+        } else {
+            // `.` has no name of its own, so ask for the full path.
+            let full = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+            if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
+                self.root_name = name.to_string();
+            }
+            let shared = manifest.workspace.as_ref().and_then(|w| w.package.as_ref());
+            if let Some(version) = shared.and_then(|p| p.version.clone()) {
+                self.root_version = Some(version);
+            }
+            self.root_license = shared.and_then(|p| p.license.as_deref().map(spdx_license));
+        }
+        Ok(())
+    }
+
+    /// Marks what cannot be reached from a local crate without a dev-dependency.
+    fn mark_dev_only(&mut self) {
+        let by_key: BTreeMap<String, &LockedPackage> =
+            self.packages.iter().map(|p| (p.key(), p)).collect();
+        let mut shipped = BTreeSet::new();
+        let mut queue: Vec<String> = self
+            .packages
             .iter()
-            .filter_map(|p| p.license.clone())
-            .collect()
+            .filter(|p| p.source.is_local())
+            .map(LockedPackage::key)
+            .collect();
+        while let Some(key) = queue.pop() {
+            if let Some(pkg) = by_key.get(&key) {
+                if shipped.insert(key) {
+                    queue.extend(pkg.dependencies.iter().cloned());
+                }
+            }
+        }
+        for pkg in &mut self.packages {
+            pkg.dev_only = !shipped.contains(&pkg.key());
+        }
     }
 }
 
@@ -229,25 +353,44 @@ struct RawLockPackage {
     dependencies: Vec<String>,
 }
 
+type DepTable = BTreeMap<String, toml::Value>;
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     package: Option<RawManifestPackage>,
     workspace: Option<RawWorkspace>,
+    #[serde(flatten)]
+    deps: RawDeps,
+    #[serde(default)]
+    target: BTreeMap<String, RawDeps>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawDeps {
+    #[serde(default)]
+    dependencies: DepTable,
+    #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
+    build: DepTable,
+    #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
+    dev: DepTable,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawManifestPackage {
     name: Option<String>,
-    version: Option<TomlFieldOrWorkspace>,
-    license: Option<TomlFieldOrWorkspace>,
-    description: Option<TomlFieldOrWorkspace>,
-    repository: Option<TomlFieldOrWorkspace>,
+    license: Option<OwnOrInherited>,
+    description: Option<OwnOrInherited>,
+    repository: Option<OwnOrInherited>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawWorkspace {
     #[serde(default)]
     members: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    dependencies: DepTable,
     package: Option<RawWorkspacePackage>,
 }
 
@@ -261,30 +404,30 @@ struct RawWorkspacePackage {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum TomlFieldOrWorkspace {
-    Value(String),
-    Workspace { workspace: bool },
+enum OwnOrInherited {
+    Own(String),
+    Inherited { workspace: bool },
 }
 
-impl TomlFieldOrWorkspace {
-    fn resolve<'a>(&'a self, ws_value: Option<&'a str>) -> Option<String> {
-        match self {
-            Self::Value(v) => Some(v.clone()),
-            Self::Workspace { workspace: true } => ws_value.map(str::to_string),
-            Self::Workspace { workspace: false } => None,
+impl OwnOrInherited {
+    fn resolve(field: Option<&Self>, shared: Option<&String>) -> Option<String> {
+        match field? {
+            Self::Own(v) => Some(v.clone()),
+            Self::Inherited { workspace } => shared.filter(|_| *workspace).cloned(),
         }
     }
 }
 
-struct RootManifestMeta {
-    package_name: Option<String>,
-    package_version: Option<String>,
-    package_license: Option<String>,
-    ws_version: Option<String>,
-    ws_license: Option<String>,
-    ws_description: Option<String>,
-    ws_repository: Option<String>,
-    ws_members: Vec<String>,
+/// What the `Cargo.toml` of a local crate adds to its lockfile entry.
+#[derive(Debug, Default)]
+struct LocalCrate {
+    license: Option<String>,
+    description: Option<String>,
+    repository: Option<String>,
+    /// Package names in `[dependencies]` and `[build-dependencies]`.
+    needed: BTreeSet<String>,
+    /// Package names in `[dev-dependencies]`.
+    dev: BTreeSet<String>,
 }
 
 fn read_to_string(path: &Path) -> Result<String, LockfileError> {
@@ -294,279 +437,227 @@ fn read_to_string(path: &Path) -> Result<String, LockfileError> {
     })
 }
 
-fn read_manifest_metadata(path: &Path) -> Result<RootManifestMeta, LockfileError> {
-    let text = read_to_string(path)?;
-    let raw: RawManifest = toml::from_str(&text).map_err(|source| LockfileError::Toml {
+fn read_manifest(path: &Path) -> Result<RawManifest, LockfileError> {
+    toml::from_str(&read_to_string(path)?).map_err(|source| LockfileError::Toml {
         path: path.to_path_buf(),
         source,
-    })?;
-
-    let ws_pkg = raw.workspace.as_ref().and_then(|w| w.package.as_ref());
-    let ws_version = ws_pkg.and_then(|p| p.version.clone());
-    let ws_license = ws_pkg.and_then(|p| p.license.clone());
-    let ws_description = ws_pkg.and_then(|p| p.description.clone());
-    let ws_repository = ws_pkg.and_then(|p| p.repository.clone());
-    let ws_members = raw.workspace.map(|w| w.members).unwrap_or_default();
-
-    let (package_name, package_version, package_license) = match raw.package {
-        Some(pkg) => (
-            pkg.name,
-            pkg.version.and_then(|v| v.resolve(ws_version.as_deref())),
-            pkg.license.and_then(|l| l.resolve(ws_license.as_deref())),
-        ),
-        None => (None, None, None),
-    };
-
-    Ok(RootManifestMeta {
-        package_name,
-        package_version,
-        package_license,
-        ws_version,
-        ws_license,
-        ws_description,
-        ws_repository,
-        ws_members,
     })
 }
 
-fn enrich_with_manifest(
-    graph: &mut DependencyGraph,
-    project_dir: &Path,
-    meta: &RootManifestMeta,
-) -> Result<(), LockfileError> {
-    type MemberMeta = (Option<String>, Option<String>, Option<String>);
-    let mut member_meta: BTreeMap<String, MemberMeta> = BTreeMap::new();
+/// Reads the manifests of the root, the workspace members and every path dependency.
+fn read_local_crates(
+    root: &Path,
+    root_manifest: &RawManifest,
+) -> Result<BTreeMap<String, LocalCrate>, LockfileError> {
+    let no_deps = DepTable::new();
+    let workspace = root_manifest.workspace.as_ref();
+    let shared_deps = workspace.map_or(&no_deps, |w| &w.dependencies);
+    let shared = workspace.and_then(|w| w.package.as_ref());
 
-    if let Some(root_name) = &meta.package_name {
-        graph.root_name.clone_from(root_name);
-        if let Some(v) = &meta.package_version {
-            graph.root_version.clone_from(v);
-        }
-        graph.root_license.clone_from(&meta.package_license);
-        member_meta.insert(
-            root_name.clone(),
-            (
-                meta.package_license.clone(),
-                meta.ws_description.clone(),
-                meta.ws_repository.clone(),
-            ),
-        );
-    } else {
-        graph.root_name = project_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-        if let Some(v) = &meta.ws_version {
-            graph.root_version.clone_from(v);
-        }
-        graph.root_license.clone_from(&meta.ws_license);
+    let mut crates = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    if let Some(workspace) = workspace {
+        queue.extend(member_dirs(root, workspace)?);
     }
-
-    for pattern in &meta.ws_members {
-        for member_dir in expand_member_pattern(project_dir, pattern) {
-            let member_toml = member_dir.join("Cargo.toml");
-            if !member_toml.exists() {
-                continue;
-            }
-            let text = read_to_string(&member_toml)?;
-            let raw: RawManifest = toml::from_str(&text).map_err(|source| LockfileError::Toml {
-                path: member_toml.clone(),
-                source,
-            })?;
-            if let Some(pkg) = raw.package {
-                if let Some(name) = pkg.name {
-                    let license = pkg
-                        .license
-                        .and_then(|l| l.resolve(meta.ws_license.as_deref()));
-                    let desc = pkg
-                        .description
-                        .and_then(|d| d.resolve(meta.ws_description.as_deref()));
-                    let repo = pkg
-                        .repository
-                        .and_then(|r| r.resolve(meta.ws_repository.as_deref()));
-                    member_meta.insert(name, (license, desc, repo));
+    while let Some(dir) = queue.pop_front() {
+        let path = dir.join("Cargo.toml");
+        if !path.is_file() || !seen.insert(fs::canonicalize(&path).unwrap_or(path.clone())) {
+            continue;
+        }
+        let manifest = read_manifest(&path)?;
+        let mut local = LocalCrate::default();
+        for deps in std::iter::once(&manifest.deps).chain(manifest.target.values()) {
+            for (table, is_dev) in [
+                (&deps.dependencies, false),
+                (&deps.build, false),
+                (&deps.dev, true),
+            ] {
+                for (alias, spec) in table {
+                    let inherited = spec.get("workspace").and_then(toml::Value::as_bool);
+                    let (spec, base) = match shared_deps.get(alias) {
+                        Some(shared) if inherited == Some(true) => (shared, root),
+                        _ => (spec, dir.as_path()),
+                    };
+                    let field = |name| spec.get(name).and_then(toml::Value::as_str);
+                    if let Some(rel) = field("path") {
+                        queue.push_back(base.join(rel));
+                    }
+                    let name = field("package").unwrap_or(alias).to_string();
+                    if is_dev {
+                        local.dev.insert(name);
+                    } else {
+                        local.needed.insert(name);
+                    }
                 }
             }
         }
+        let Some(package) = manifest.package else {
+            continue;
+        };
+        if let Some(name) = package.name {
+            let own = |field: Option<&OwnOrInherited>, shared: Option<&String>| {
+                OwnOrInherited::resolve(field, shared)
+            };
+            local.license = own(
+                package.license.as_ref(),
+                shared.and_then(|s| s.license.as_ref()),
+            )
+            .map(|l| spdx_license(&l));
+            local.description = own(
+                package.description.as_ref(),
+                shared.and_then(|s| s.description.as_ref()),
+            );
+            local.repository = own(
+                package.repository.as_ref(),
+                shared.and_then(|s| s.repository.as_ref()),
+            );
+            crates.insert(name, local);
+        }
     }
+    Ok(crates)
+}
 
-    for pkg in &mut graph.packages {
-        if let Some((license, desc, repo)) = member_meta.get(&pkg.name) {
-            if pkg.source.is_local() {
-                pkg.license.clone_from(license);
-                pkg.description.clone_from(desc);
-                pkg.repository.clone_from(repo);
+/// Cargo's old `MIT/Apache-2.0` form means the same as `MIT OR Apache-2.0`.
+fn spdx_license(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Expands `workspace.members`, which can contain globs, and drops `workspace.exclude`.
+fn member_dirs(root: &Path, workspace: &RawWorkspace) -> Result<Vec<PathBuf>, LockfileError> {
+    let excluded: Vec<PathBuf> = workspace.exclude.iter().map(|e| root.join(e)).collect();
+    let mut dirs = Vec::new();
+    for member in &workspace.members {
+        let bad = || LockfileError::MemberPattern(member.clone());
+        let escaped_root = glob::Pattern::escape(root.to_str().ok_or_else(bad)?);
+        for dir in glob::glob(&format!("{escaped_root}/{member}")).map_err(|_| bad())? {
+            let dir = dir.map_err(|_| bad())?;
+            if !excluded.iter().any(|e| dir.starts_with(e)) {
+                dirs.push(dir);
             }
         }
     }
-
-    if graph.root_version == "0.0.0" {
-        if let Some(first_local) = graph.packages.iter().find(|p| p.source.is_local()) {
-            graph.root_version.clone_from(&first_local.version);
-        }
-    }
-    Ok(())
-}
-
-/// Expands simple Cargo workspace member globs (`crates/*` or literal relative paths).
-fn expand_member_pattern(root: &Path, pattern: &str) -> Vec<PathBuf> {
-    if let Some(prefix) = pattern.strip_suffix("/*") {
-        let base = root.join(prefix);
-        let Ok(entries) = fs::read_dir(&base) else {
-            return Vec::new();
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        dirs
-    } else {
-        vec![root.join(pattern)]
-    }
+    Ok(dirs)
 }
 
 fn parse_cargo_lock(lock_text: &str, path: &Path) -> Result<DependencyGraph, LockfileError> {
-    let normalized = lock_text.replace("\r\n", "\n");
-    let raw: RawCargoLock = toml::from_str(&normalized).map_err(|source| LockfileError::Toml {
+    let raw: RawCargoLock = toml::from_str(lock_text).map_err(|source| LockfileError::Toml {
         path: path.to_path_buf(),
         source,
     })?;
-
-    let lock_version = raw.version.unwrap_or(3);
+    let lock_version = raw.version.ok_or(LockfileError::LegacyVersion)?;
     if !matches!(lock_version, 3 | 4) {
         return Err(LockfileError::UnsupportedVersion(lock_version));
     }
 
-    // Build lookup index so bare dependency names ("serde") resolve cleanly to unique keys.
-    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut raw_packages = raw.package;
-    raw_packages.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.version.cmp(&b.version))
-            .then_with(|| a.source.cmp(&b.source))
-    });
-
-    let mut pkg_keys = Vec::with_capacity(raw_packages.len());
-    for pkg in &raw_packages {
-        let source = parse_source(pkg.source.as_deref());
-        let key = format_key(&pkg.name, &pkg.version, &source);
-        by_name
-            .entry(pkg.name.clone())
-            .or_default()
-            .push((pkg.version.clone(), key.clone()));
-        pkg_keys.push((source, key));
-    }
-
-    let mut packages = Vec::with_capacity(raw_packages.len());
-    let mut workspace_members = Vec::new();
-
-    for (raw_pkg, (source, _key)) in raw_packages.into_iter().zip(pkg_keys) {
-        if source.is_local() {
-            workspace_members.push(raw_pkg.name.clone());
-        }
-        let mut resolved_deps = BTreeSet::new();
-        for dep_spec in raw_pkg.dependencies {
-            if let Some(resolved) = resolve_dep_spec(&dep_spec, &by_name) {
-                resolved_deps.insert(resolved);
-            }
-        }
-        packages.push(LockedPackage {
-            name: raw_pkg.name,
-            version: raw_pkg.version,
-            source,
-            checksum: raw_pkg.checksum,
+    let mut wanted = Vec::with_capacity(raw.package.len());
+    let mut packages: Vec<LockedPackage> = Vec::with_capacity(raw.package.len());
+    for pkg in raw.package {
+        let package = LockedPackage {
+            source: PackageSource::parse(pkg.source.as_deref()),
+            name: pkg.name,
+            version: pkg.version,
+            checksum: pkg.checksum,
             license: None,
             description: None,
             repository: None,
-            dependencies: resolved_deps.into_iter().collect(),
-        });
+            dependencies: Vec::new(),
+            dev_dependencies: Vec::new(),
+            dev_only: false,
+        };
+        wanted.push((package.key(), pkg.dependencies));
+        packages.push(package);
+    }
+    packages.sort_by_cached_key(|p| (p.name.clone(), p.version.clone(), p.key()));
+
+    let mut by_name: BTreeMap<&str, Vec<&LockedPackage>> = BTreeMap::new();
+    for pkg in &packages {
+        by_name.entry(&pkg.name).or_default().push(pkg);
+    }
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, specs) in wanted {
+        let mut resolved = BTreeSet::new();
+        for spec in specs {
+            let found = resolve_dep_spec(&spec, &by_name).ok_or_else(|| {
+                LockfileError::UnknownDependency {
+                    package: key.clone(),
+                    dependency: spec.clone(),
+                }
+            })?;
+            resolved.insert(found.key());
+        }
+        edges.insert(key, resolved.into_iter().collect());
+    }
+    for pkg in &mut packages {
+        pkg.dependencies = edges.remove(&pkg.key()).unwrap_or_default();
     }
 
-    workspace_members.sort();
+    let locals: Vec<&LockedPackage> = packages.iter().filter(|p| p.source.is_local()).collect();
+    let mut workspace_members: Vec<String> = locals.iter().map(|p| p.name.clone()).collect();
     workspace_members.dedup();
-
-    let (root_name, root_version) = if workspace_members.len() == 1 {
-        let member = &workspace_members[0];
-        let pkg = packages
-            .iter()
-            .find(|p| p.source.is_local() && &p.name == member);
-        match pkg {
-            Some(p) => (p.name.clone(), p.version.clone()),
-            None => (String::new(), "0.0.0".to_string()),
-        }
-    } else {
-        (String::new(), "0.0.0".to_string())
+    let single = match locals.as_slice() {
+        [only] => Some(*only),
+        _ => None,
     };
+    let same_version = locals
+        .first()
+        .filter(|first| locals.iter().all(|p| p.version == first.version));
 
     Ok(DependencyGraph {
         lock_version,
-        root_name,
-        root_version,
+        root_name: single.map_or_else(|| "workspace".to_string(), |p| p.name.clone()),
+        root_version: same_version.map(|p| p.version.clone()),
         root_license: None,
+        root_key: single.map(LockedPackage::key),
         workspace_members,
         packages,
     })
 }
 
-fn parse_source(raw: Option<&str>) -> PackageSource {
-    match raw {
-        Some(s) if s.starts_with("git+") => PackageSource::Git(s.to_string()),
-        Some(s) => PackageSource::Registry(s.to_string()),
-        None => PackageSource::Local,
-    }
-}
-
-fn format_key(name: &str, version: &str, source: &PackageSource) -> String {
-    match source {
-        PackageSource::Registry(s) | PackageSource::Git(s) => format!("{name}@{version} ({s})"),
-        PackageSource::Local => format!("{name}@{version} (local)"),
-    }
-}
-
-/// Resolves a `Cargo.lock` dependency entry like `"serde"`, `"syn 2.0.117"`,
-/// or `"foo 0.1.0 (git+https://...)"` to a locked package key.
-fn resolve_dep_spec(
+/// Resolves an entry like `serde`, `syn 2.0.117` or `foo 0.1.0 (git+https://...)`.
+///
+/// Cargo writes the version only when the name is ambiguous, and the source only when the
+/// version is too. Anything that still fits several packages is an error, not a guess.
+fn resolve_dep_spec<'a>(
     spec: &str,
-    by_name: &BTreeMap<String, Vec<(String, String)>>,
-) -> Option<String> {
+    by_name: &BTreeMap<&str, Vec<&'a LockedPackage>>,
+) -> Option<&'a LockedPackage> {
     let mut parts = spec.split_whitespace();
-    let name = parts.next()?;
-    let version = parts.next();
-    let source_part = parts.next();
-
-    let candidates = by_name.get(name)?;
-    if let Some(src) = source_part {
-        let src_clean = src.trim_start_matches('(').trim_end_matches(')');
-        if let Some((_, key)) = candidates
-            .iter()
-            .find(|(v, k)| version.is_none_or(|ver| v == ver) && k.contains(src_clean))
-        {
-            return Some(key.clone());
-        }
+    let mut found = by_name.get(parts.next()?)?.clone();
+    if let Some(version) = parts.next() {
+        found.retain(|p| p.version == version);
     }
-    if let Some(ver) = version {
-        if let Some((_, key)) = candidates.iter().find(|(v, _)| v == ver) {
-            return Some(key.clone());
-        }
+    if let Some(source) = parts.next() {
+        let source = source.trim_start_matches('(').trim_end_matches(')');
+        let wanted = PackageSource::parse(Some(source));
+        found.retain(|p| match (&p.source, &wanted) {
+            // The entry can leave out the commit.
+            (PackageSource::Git(have), PackageSource::Git(want)) => {
+                have == want || have.starts_with(&format!("{want}@"))
+            }
+            (have, want) => have == want,
+        });
+    } else if found.len() > 1 {
+        found.retain(|p| p.source.is_local()); // local crates have no source to write
     }
-    candidates.first().map(|(_, key)| key.clone())
+    match found.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
-fn percent_encode_query(input: &str) -> String {
+/// Percent-encodes everything but unreserved characters and the ones in `keep`.
+pub(crate) fn percent_encode(input: &str, keep: &[u8]) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(out, "%{byte:02X}");
-            }
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) || keep.contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -605,7 +696,7 @@ checksum = "def456"
         let graph = DependencyGraph::from_lock_str(SAMPLE_LOCK_V4).unwrap();
         assert_eq!(graph.lock_version, 4);
         assert_eq!(graph.root_name, "demo-app");
-        assert_eq!(graph.root_version, "0.2.0");
+        assert_eq!(graph.root_version.as_deref(), Some("0.2.0"));
         assert_eq!(graph.workspace_members, vec!["demo-app"]);
         assert_eq!(graph.external_count(), 2);
 
@@ -640,20 +731,136 @@ checksum = "def456"
     }
 
     #[test]
-    fn parses_git_source_purl() {
+    fn git_and_other_registries_get_addresses_a_tool_can_use() {
         let lock = r#"
 version = 4
 
 [[package]]
-name = "tgw-ota-core"
+name = "ota"
 version = "0.1.0"
-source = "git+https://github.com/Ellops/tgw-control-ota.git?rev=6e3507f#6e3507f123"
+source = "git+https://github.com/Ellops/ota.git?rev=6e3507f#6e3507f123"
+
+[[package]]
+name = "private"
+version = "1.0.0+build.5"
+source = "sparse+https://crates.example.com/index/"
 "#;
         let graph = DependencyGraph::from_lock_str(lock).unwrap();
-        let pkg = &graph.packages[0];
-        assert!(matches!(pkg.source, PackageSource::Git(_)));
-        assert!(pkg
-            .purl()
-            .starts_with("pkg:cargo/tgw-ota-core@0.1.0?vcs_url="));
+        let ota = &graph.packages[0];
+        assert_eq!(
+            ota.purl(),
+            "pkg:cargo/ota@0.1.0?vcs_url=git%2Bhttps://github.com/Ellops/ota.git%406e3507f123"
+        );
+        assert_eq!(
+            ota.download_url().as_deref(),
+            Some("git+https://github.com/Ellops/ota.git@6e3507f123")
+        );
+        let private = &graph.packages[1];
+        assert_eq!(
+            private.purl(),
+            "pkg:cargo/private@1.0.0%2Bbuild.5?repository_url=https://crates.example.com/index/"
+        );
+        assert_eq!(private.download_url(), None);
+    }
+
+    #[test]
+    fn a_lockfile_without_a_version_line_is_refused() {
+        // Formats 1 and 2 have no version line. Format 1 keeps checksums elsewhere, so
+        // reading it as format 3 gave an SBOM without checksums.
+        let old = SAMPLE_LOCK_V4.replace("version = 4\n", "");
+        assert!(matches!(
+            DependencyGraph::from_lock_str(&old),
+            Err(LockfileError::LegacyVersion)
+        ));
+    }
+
+    #[test]
+    fn a_dependency_that_is_not_listed_is_an_error() {
+        let damaged = SAMPLE_LOCK_V4.replace("name = \"serde\"", "name = \"serde_x\"");
+        assert!(matches!(
+            DependencyGraph::from_lock_str(&damaged),
+            Err(LockfileError::UnknownDependency { .. })
+        ));
+    }
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    const REGISTRY: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+
+    #[test]
+    fn crates_needed_only_by_tests_are_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/fw-*\"]\nexclude = [\"crates/fw-old\"]\n\
+             [workspace.package]\nlicense = \"MIT/Apache-2.0\"\n\
+             [workspace.dependencies]\nhelper = { path = \"tools/helper\" }\n",
+        );
+        write(
+            tmp.path(),
+            "crates/fw-app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nlicense.workspace = true\n\
+             [dependencies]\nrenamed = { package = \"crc\", version = \"3\" }\n\
+             [dev-dependencies]\nproptest = \"1\"\ncrc = \"3\"\nhelper.workspace = true\n\
+             [target.'cfg(windows)'.build-dependencies]\ncc = \"1\"\n",
+        );
+        write(tmp.path(), "crates/fw-old/Cargo.toml", "not a manifest");
+        write(
+            tmp.path(),
+            "tools/helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"1.0.0\"\nlicense = \"MIT\"\n",
+        );
+        let external = |name: &str, deps: &str| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"3.0.0\"\n{REGISTRY}\n{deps}\n")
+        };
+        write(
+            tmp.path(),
+            "Cargo.lock",
+            &[
+                "version = 4\n".to_string(),
+                "[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n\
+                 dependencies = [\"cc\", \"crc\", \"helper\", \"proptest\"]\n"
+                    .to_string(),
+                "[[package]]\nname = \"helper\"\nversion = \"1.0.0\"\n".to_string(),
+                external("cc", ""),
+                external("crc", ""),
+                external("proptest", "dependencies = [\"crc\", \"rand\"]"),
+                external("rand", ""),
+            ]
+            .join("\n"),
+        );
+        let graph = DependencyGraph::from_project_dir(tmp.path()).unwrap();
+        let dev_only: Vec<&str> = graph
+            .packages
+            .iter()
+            .filter(|p| p.dev_only)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(dev_only, ["proptest", "rand"]);
+        let app = graph.find_by_name("app")[0];
+        assert_eq!(app.license.as_deref(), Some("MIT OR Apache-2.0"));
+        // Not a workspace member, but found through the path dependency.
+        assert_eq!(
+            graph.find_by_name("helper")[0].license.as_deref(),
+            Some("MIT")
+        );
+        assert_eq!(graph.root_version.as_deref(), Some("1.0.0"));
+        assert_eq!(graph.root_key, None);
+    }
+
+    #[test]
+    fn an_out_of_date_lockfile_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "Cargo.toml", "[package]\nname = \"renamed\"\n");
+        write(tmp.path(), "Cargo.lock", SAMPLE_LOCK_V4);
+        assert!(matches!(
+            DependencyGraph::from_project_dir(tmp.path()),
+            Err(LockfileError::RootNotLocked(name)) if name == "renamed"
+        ));
     }
 }

@@ -38,6 +38,9 @@ pub enum PolicyError {
 pub struct Policy {
     /// Product display name.
     pub product: String,
+    /// Product version. Needed only for a workspace whose members have different versions.
+    #[serde(default)]
+    pub version: Option<String>,
     /// Manufacturer / supplier name placed in SBOMs and manifests.
     #[serde(default)]
     pub supplier: Option<String>,
@@ -82,6 +85,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             product: "unnamed-product".to_string(),
+            version: None,
             supplier: None,
             security_contact: None,
             support_until: None,
