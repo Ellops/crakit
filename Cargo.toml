@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/crakit-core", "crates/crakit-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+authors = ["Ewerton Vasconcelos Lopes <81588048+Ellops@users.noreply.github.com>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+semver = "1"
+uuid = { version = "1", features = ["v4", "v5"] }
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+comfy-table = "7"
+tempfile = "3"
+proptest = "1"
+crakit-core = { path = "crates/crakit-core" }
