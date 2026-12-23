@@ -3,21 +3,23 @@
 //! policy compliance gating, and Ed25519 signed release bundles.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use crakit_core::advisory::AdvisoryDb;
 use crakit_core::bundle::{
-    digest_file, maybe_inspect_tgwpkg, verify_bundle, write_signed_bundle, ReleaseManifest,
-    ReleaseSigningKey, ReleaseVerifyingKey,
+    verify_bundle, write_signed_bundle, FileDigest, ReleaseManifest, ReleaseSigningKey,
+    ReleaseVerifyingKey, MANIFEST_FILE, MANIFEST_VERSION, SIGNATURE_FILE,
 };
 use crakit_core::lockfile::DependencyGraph;
 use crakit_core::policy::{evaluate_project, CheckStatus, EvaluationReport, Policy};
 use crakit_core::report::render_markdown;
 use crakit_core::sbom::{render_sbom, SbomFormat, SbomOptions};
+use crakit_core::tgwpkg::inspect_tgwpkg;
 use crakit_core::vex::VexDocument;
 
 #[derive(Parser)]
@@ -61,7 +63,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Generate an Ed25519 release signing keypair (`release.key` + `release.pub`).
+    /// Generate an Ed25519 key pair, `release.key` and `release.pub`. Never replaces a key.
     Keygen {
         /// Output directory for key files.
         #[arg(long)]
@@ -109,48 +111,57 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Build a signed release bundle (artifact copy, CycloneDX + SPDX SBOMs, report, manifest, sig).
-    Bundle {
-        /// Project directory containing `Cargo.lock`.
-        #[arg(long, default_value = ".")]
-        project: PathBuf,
-        /// Primary release binary or firmware image (supports `TGWPKG01` header inspection).
-        #[arg(long)]
-        artifact: PathBuf,
-        /// Ed25519 private signing key file (64 hex chars).
-        #[arg(long)]
-        key: PathBuf,
-        /// Output bundle directory.
-        #[arg(long)]
-        out: PathBuf,
-        /// Optional policy TOML file.
-        #[arg(long)]
-        policy: Option<PathBuf>,
-        /// OSV advisories: a JSON file, or a folder of them.
-        #[arg(long)]
-        advisories: Option<PathBuf>,
-        /// OpenVEX document that explains advisories.
-        #[arg(long)]
-        vex: Option<PathBuf>,
-        /// Optional hardware revision code.
-        #[arg(long)]
-        hw_rev: Option<u16>,
-        /// Last day of security updates (`YYYY-MM-DD`), instead of the one in `crakit.toml`.
-        #[arg(long)]
-        support_until: Option<NaiveDate>,
-        /// Optional git commit SHA string.
-        #[arg(long)]
-        git_commit: Option<String>,
-    },
-    /// Verify a signed release bundle offline against an Ed25519 public key.
+    /// Check a project, then sign a release: the artifact, both SBOMs, the report and the VEX
+    /// document.
+    ///
+    /// Exits with 2 and writes nothing when a check fails.
+    Bundle(BundleArgs),
+    /// Verify a bundle offline: the signature, every file, and that no other file is there.
     Verify {
         /// Path to the release bundle directory.
         #[arg(long)]
         bundle: PathBuf,
-        /// Ed25519 public key (64 hex chars or path to `.pub` file).
+        /// Public key: 64 hex characters, or the path of `release.pub`.
         #[arg(long)]
         pubkey: String,
     },
+}
+
+#[derive(Args)]
+struct BundleArgs {
+    /// Project directory containing `Cargo.lock`.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+    /// The release binary or firmware image. A `TGWPKG01` OTA package is checked too.
+    #[arg(long)]
+    artifact: PathBuf,
+    /// Private key file from `crakit keygen`.
+    #[arg(long)]
+    key: PathBuf,
+    /// Folder for the bundle. It must be new or empty.
+    #[arg(long)]
+    out: PathBuf,
+    /// Policy TOML path (defaults to `<project>/crakit.toml` if present).
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// OSV advisories: a JSON file, or a folder of them.
+    #[arg(long)]
+    advisories: Option<PathBuf>,
+    /// OpenVEX document that explains advisories.
+    #[arg(long)]
+    vex: Option<PathBuf>,
+    /// Hardware revision. Taken from the artifact if that is an OTA package.
+    #[arg(long)]
+    hw_rev: Option<u16>,
+    /// Last day of security updates (`YYYY-MM-DD`), instead of the one in `crakit.toml`.
+    #[arg(long)]
+    support_until: Option<NaiveDate>,
+    /// Git commit of the release.
+    #[arg(long)]
+    git_commit: Option<String>,
+    /// Sign even if a check fails. The manifest records that it did.
+    #[arg(long)]
+    allow_failing: bool,
 }
 
 fn main() -> ExitCode {
@@ -200,11 +211,11 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             let vk = sk.verifying_key();
             let priv_path = out.join("release.key");
             let pub_path = out.join("release.pub");
-            fs::write(&priv_path, format!("{}\n", sk.to_hex()))
-                .map_err(|e| format!("write private key: {e}"))?;
-            set_owner_only_permissions(&priv_path);
-            fs::write(&pub_path, format!("{}\n", vk.to_hex()))
-                .map_err(|e| format!("write public key: {e}"))?;
+            if pub_path.exists() {
+                return Err(format!("{} already exists", pub_path.display()));
+            }
+            write_new(&priv_path, &sk.to_hex(), true)?;
+            write_new(&pub_path, &vk.to_hex(), false)?;
             println!("private key: {}", priv_path.display());
             println!("public key:  {}", pub_path.display());
             println!("verifying_key_hex={}", vk.to_hex());
@@ -273,115 +284,12 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 Ok(ExitCode::from(2))
             }
         }
-        Commands::Bundle {
-            project,
-            artifact,
-            key,
-            out,
-            policy,
-            advisories,
-            vex,
-            hw_rev,
-            support_until,
-            git_commit,
-        } => {
-            let (graph, mut pol) = load_project(&project, policy.as_deref())?;
-            let version = graph.root_version.clone().ok_or(
-                "the workspace members have different versions: set `version` in crakit.toml",
-            )?;
-            if support_until.is_some() {
-                pol.support_until = support_until;
-            }
-            let key_hex =
-                fs::read_to_string(&key).map_err(|e| format!("read key {}: {e}", key.display()))?;
-            let signing_key = ReleaseSigningKey::from_hex(&key_hex).map_err(|e| e.to_string())?;
-
-            let eval = evaluate(
-                &project,
-                &graph,
-                &pol,
-                advisories.as_deref(),
-                vex.as_deref(),
-            )?;
-            fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-
-            let artifact_name = artifact
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| "invalid artifact filename".to_string())?
-                .to_string();
-            let bundle_artifact = out.join(&artifact_name);
-            fs::copy(&artifact, &bundle_artifact).map_err(|e| format!("copy artifact: {e}"))?;
-
-            let opts = SbomOptions {
-                timestamp: sbom_timestamp(Some(now.clone()))?,
-                supplier: pol.supplier.clone(),
-            };
-            let cdx_path = out.join("sbom.cyclonedx.json");
-            let spdx_path = out.join("sbom.spdx.json");
-            let report_path = out.join("cra-report.md");
-
-            let cdx =
-                serde_json::to_string_pretty(&render_sbom(&graph, SbomFormat::CycloneDx, &opts))
-                    .map_err(|e| e.to_string())?;
-            let spdx = serde_json::to_string_pretty(&render_sbom(&graph, SbomFormat::Spdx, &opts))
-                .map_err(|e| e.to_string())?;
-            fs::write(&cdx_path, format!("{cdx}\n")).map_err(|e| e.to_string())?;
-            fs::write(&spdx_path, format!("{spdx}\n")).map_err(|e| e.to_string())?;
-            fs::write(&report_path, render_markdown(&eval)).map_err(|e| e.to_string())?;
-
-            let mut files = vec![
-                digest_file(&bundle_artifact, &artifact_name, "artifact")
-                    .map_err(|e| e.to_string())?,
-                digest_file(&cdx_path, "sbom.cyclonedx.json", "sbom_cyclonedx")
-                    .map_err(|e| e.to_string())?,
-                digest_file(&spdx_path, "sbom.spdx.json", "sbom_spdx")
-                    .map_err(|e| e.to_string())?,
-                digest_file(&report_path, "cra-report.md", "report").map_err(|e| e.to_string())?,
-            ];
-
-            if let Some(src_vex) = vex {
-                let dst_vex = out.join("vex.json");
-                fs::copy(&src_vex, &dst_vex).map_err(|e| format!("copy vex: {e}"))?;
-                files.push(digest_file(&dst_vex, "vex.json", "vex").map_err(|e| e.to_string())?);
-            }
-
-            let tgwpkg = maybe_inspect_tgwpkg(&bundle_artifact);
-            let manifest = ReleaseManifest {
-                schema_version: 1,
-                product: pol.product,
-                version,
-                supplier: pol.supplier,
-                hw_rev,
-                support_until: pol.support_until.map(|d| d.to_string()),
-                security_contact: pol.security_contact,
-                git_commit,
-                created_at: now,
-                signing_pubkey_hex: signing_key.verifying_key().to_hex(),
-                tgwpkg,
-                files,
-            };
-
-            let (manifest_path, sig_path) =
-                write_signed_bundle(&out, &manifest, &signing_key).map_err(|e| e.to_string())?;
-            println!("bundle ready: {}", out.display());
-            println!("  manifest:   {}", manifest_path.display());
-            println!("  signature:  {}", sig_path.display());
-            println!("  files:      {}", manifest.files.len());
-            println!(
-                "  cra check:  {} ({} fail, {} warn)",
-                if eval.passed { "PASS" } else { "FAIL" },
-                eval.fail_count(),
-                eval.warn_count()
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Bundle(args) => bundle(args),
         Commands::Verify { bundle, pubkey } => {
-            let key_text = if Path::new(&pubkey).is_file() {
-                fs::read_to_string(&pubkey).map_err(|e| format!("read pubkey {pubkey}: {e}"))?
-            } else {
+            let key_text = if pubkey.trim().len() == 64 {
                 pubkey
+            } else {
+                fs::read_to_string(&pubkey).map_err(|e| format!("read public key {pubkey}: {e}"))?
             };
             let verifying_key =
                 ReleaseVerifyingKey::from_hex(&key_text).map_err(|e| e.to_string())?;
@@ -393,15 +301,168 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 manifest.files.len(),
                 manifest.created_at
             );
-            if let Some(pkg) = manifest.tgwpkg {
+            if let Some(offer) = manifest.tgwpkg {
                 println!(
-                    "  TGWPKG01: version_code={} hw_rev={} image_bytes={} crc_ok={}",
-                    pkg.version_code, pkg.hw_rev, pkg.actual_image_size, pkg.frame_crc_ok
+                    "  OTA package: version code {}, hardware revision {}, {} bytes",
+                    offer.version_code, offer.hw_rev, offer.image_size
                 );
+            }
+            if !manifest.checks_passed {
+                println!("  WARNING: signed although a check failed, see {REPORT_FILE}");
             }
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Files that `bundle` writes itself.
+const CYCLONEDX_FILE: &str = "sbom.cyclonedx.json";
+const SPDX_FILE: &str = "sbom.spdx.json";
+const REPORT_FILE: &str = "cra-report.md";
+const VEX_FILE: &str = "vex.json";
+
+fn bundle(args: BundleArgs) -> Result<ExitCode, String> {
+    let (graph, mut policy) = load_project(&args.project, args.policy.as_deref())?;
+    let version = graph
+        .root_version
+        .clone()
+        .ok_or("the workspace members have different versions: set `version` in crakit.toml")?;
+    policy.support_until = args.support_until.or(policy.support_until);
+
+    let key = load_release_key(&args.key, &policy)?;
+    let name = artifact_name(&args.artifact)?;
+    let artifact = read(&args.artifact)?;
+    let offer = inspect_tgwpkg(&artifact).map_err(|e| format!("{name}: {e}"))?;
+    if let (Some(wanted), Some(offer)) = (args.hw_rev, &offer) {
+        if wanted != offer.hw_rev {
+            return Err(format!(
+                "{name} is for hardware revision {}, not {wanted}",
+                offer.hw_rev
+            ));
+        }
+    }
+
+    let eval = evaluate(
+        &args.project,
+        &graph,
+        &policy,
+        args.advisories.as_deref(),
+        args.vex.as_deref(),
+    )?;
+    if !eval.passed && !args.allow_failing {
+        print_eval_table(&eval);
+        eprintln!("not signed: fix what failed, or pass --allow-failing");
+        return Ok(ExitCode::from(2));
+    }
+
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let opts = SbomOptions {
+        timestamp: sbom_timestamp(Some(now.clone()))?,
+        supplier: policy.supplier.clone(),
+    };
+    let sbom = |format| {
+        serde_json::to_string_pretty(&render_sbom(&graph, format, &opts))
+            .map(|text| format!("{text}\n").into_bytes())
+            .map_err(|e| e.to_string())
+    };
+    let mut files = vec![
+        (name.as_str(), "artifact", artifact),
+        (
+            CYCLONEDX_FILE,
+            "sbom_cyclonedx",
+            sbom(SbomFormat::CycloneDx)?,
+        ),
+        (SPDX_FILE, "sbom_spdx", sbom(SbomFormat::Spdx)?),
+        (REPORT_FILE, "report", render_markdown(&eval).into_bytes()),
+    ];
+    if let Some(vex) = &args.vex {
+        files.push((VEX_FILE, "vex", read(vex)?));
+    }
+
+    // Nothing is written before this point, so a refused release leaves no files behind.
+    let create = |e| format!("create {}: {e}", args.out.display());
+    fs::create_dir_all(&args.out).map_err(create)?;
+    if fs::read_dir(&args.out).map_err(create)?.next().is_some() {
+        return Err(format!("{} is not empty", args.out.display()));
+    }
+    for (name, _, bytes) in &files {
+        fs::write(args.out.join(name), bytes).map_err(|e| format!("write {name}: {e}"))?;
+    }
+    let manifest = ReleaseManifest {
+        schema_version: MANIFEST_VERSION,
+        product: policy.product,
+        version,
+        supplier: policy.supplier,
+        hw_rev: args.hw_rev.or(offer.as_ref().map(|o| o.hw_rev)),
+        support_until: policy.support_until.map(|d| d.to_string()),
+        security_contact: policy.security_contact,
+        git_commit: args.git_commit,
+        created_at: now,
+        signing_pubkey_hex: key.verifying_key().to_hex(),
+        tgwpkg: offer,
+        checks_passed: eval.passed,
+        files: files
+            .iter()
+            .map(|(name, role, bytes)| FileDigest::new(name, role, bytes))
+            .collect(),
+    };
+    write_signed_bundle(&args.out, &manifest, &key).map_err(|e| e.to_string())?;
+    println!(
+        "signed {} {}: {} files in {}",
+        manifest.product,
+        manifest.version,
+        manifest.files.len(),
+        args.out.display()
+    );
+    println!(
+        "checks: {} ({} failed, {} warnings), see {REPORT_FILE}",
+        if eval.passed { "PASS" } else { "FAIL" },
+        eval.fail_count(),
+        eval.warn_count()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Reads the private key. If crakit.toml names a release key, it must be that one.
+fn load_release_key(path: &Path, policy: &Policy) -> Result<ReleaseSigningKey, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let key = ReleaseSigningKey::from_hex(&text).map_err(|e| e.to_string())?;
+    let pinned = policy.release_pubkey_hex.as_deref().unwrap_or("").trim();
+    let given = key.verifying_key().to_hex();
+    if !pinned.is_empty() && !pinned.eq_ignore_ascii_case(&given) {
+        return Err(format!(
+            "{} is not the release key: crakit.toml has {pinned}, this one is {given}",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+/// The file name of the artifact, unless the bundle needs that name for another file.
+/// Windows and macOS do not tell `VEX.json` from `vex.json`.
+fn artifact_name(artifact: &Path) -> Result<String, String> {
+    let name = artifact
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} has no usable file name", artifact.display()))?;
+    let reserved = [
+        CYCLONEDX_FILE,
+        SPDX_FILE,
+        REPORT_FILE,
+        VEX_FILE,
+        MANIFEST_FILE,
+        SIGNATURE_FILE,
+    ];
+    if reserved.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+        return Err(format!(
+            "the bundle has its own {name}: rename the artifact"
+        ));
+    }
+    Ok(name.to_string())
 }
 
 /// Reads the project and its policy. The policy names a workspace that has no root package.
@@ -502,11 +563,20 @@ fn print_eval_table(eval: &EvaluationReport) {
     );
 }
 
-#[cfg(unix)]
-fn set_owner_only_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+/// Creates a key file. An existing one is never replaced: without the old private key, no
+/// update can be signed for devices that trust it.
+fn write_new(path: &Path, text: &str, private: bool) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private; // the file gets the permissions of its folder
+    options
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{text}"))
+        .map_err(|e| format!("create {}: {e}", path.display()))
 }
-
-#[cfg(not(unix))]
-fn set_owner_only_permissions(_path: &Path) {}

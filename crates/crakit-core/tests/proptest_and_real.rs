@@ -95,6 +95,7 @@ fn full_bundle_rejects_missing_and_corrupted_sbom() {
         created_at: "2026-12-20T11:25:00Z".into(),
         signing_pubkey_hex: vk.to_hex(),
         tgwpkg: None,
+        checks_passed: true,
         files: vec![
             digest_file(&fw, "app.bin", "artifact").unwrap(),
             digest_file(&sbom, "sbom.cyclonedx.json", "sbom_cyclonedx").unwrap(),

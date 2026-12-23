@@ -292,8 +292,8 @@ dependencies = [
  "comfy-table",
  "crakit-core",
  "serde_json",
+ "sha2",
  "tempfile",
- "toml",
 ]
 
 [[package]]

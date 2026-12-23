@@ -1,6 +1,8 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use sha2::{Digest, Sha256};
 
 fn crakit() -> Command {
     Command::new(env!("CARGO_BIN_EXE_crakit"))
@@ -43,111 +45,198 @@ checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     );
 }
 
-fn synthetic_tgwpkg(version: u32, hw_rev: u16, image: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0u8; 137];
-    frame[0..2].copy_from_slice(b"TG");
-    frame[2] = 0x01;
-    frame[3] = 0x07;
+/// A project, a key pair and a firmware file in a temporary folder.
+struct Setup {
+    tmp: tempfile::TempDir,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let setup = Self {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        setup_demo_project(&setup.path("demo-fw"));
+        fs::write(setup.path("fw.bin"), b"\xE9firmware").unwrap();
+        assert_eq!(setup.keygen("keys").0, Some(0));
+        setup
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn run(command: &mut Command) -> (Option<i32>, String) {
+        let out = command.output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code(), String::from_utf8_lossy(&text).into())
+    }
+
+    fn keygen(&self, dir: &str) -> (Option<i32>, String) {
+        Self::run(crakit().args(["keygen", "--out"]).arg(self.path(dir)))
+    }
+
+    /// Signs `artifact` into the folder `bundle`.
+    fn bundle(&self, artifact: &str, extra: &[&str]) -> (Option<i32>, String) {
+        Self::run(
+            crakit()
+                .args(["bundle", "--project"])
+                .arg(self.path("demo-fw"))
+                .arg("--artifact")
+                .arg(self.path(artifact))
+                .arg("--key")
+                .arg(self.path("keys/release.key"))
+                .arg("--out")
+                .arg(self.path("bundle"))
+                .args(extra),
+        )
+    }
+
+    fn verify(&self, keys: &str) -> (Option<i32>, String) {
+        Self::run(
+            crakit()
+                .args(["verify", "--bundle"])
+                .arg(self.path("bundle"))
+                .arg("--pubkey")
+                .arg(self.path(keys).join("release.pub")),
+        )
+    }
+}
+
+fn ota_package(hw_rev: u16, image: &[u8], hash: [u8; 32]) -> Vec<u8> {
+    let mut frame = [0u8; 135];
+    frame[..4].copy_from_slice(&[b'T', b'G', 0x01, 0x07]);
     frame[21..23].copy_from_slice(&112u16.to_be_bytes());
-    frame[23..27].copy_from_slice(&version.to_be_bytes());
+    frame[23..27].copy_from_slice(&5u32.to_be_bytes());
     frame[27..31].copy_from_slice(&u32::try_from(image.len()).unwrap().to_be_bytes());
-    frame[31..33].copy_from_slice(&256u16.to_be_bytes());
     frame[33..35].copy_from_slice(&hw_rev.to_be_bytes());
-    frame[35..39].copy_from_slice(&1u32.to_be_bytes());
-    frame[39..71].copy_from_slice(&[0xAB; 32]);
+    frame[39..71].copy_from_slice(&hash);
     let mut crc: u16 = 0xFFFF;
-    for &b in &frame[2..135] {
+    for &b in &frame[2..] {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 {
-            crc = if (crc & 0x8000) != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
+            let carry = crc & 0x8000 != 0;
+            crc = (crc << 1) ^ if carry { 0x1021 } else { 0 };
         }
     }
-    frame[135..137].copy_from_slice(&crc.to_be_bytes());
-    [b"TGWPKG01".as_slice(), &frame, image].concat()
+    [b"TGWPKG01", &frame[..], &crc.to_be_bytes(), image].concat()
 }
 
 #[test]
-fn bundle_and_verify_catches_tampering_and_wrong_key() {
-    let tmp = tempfile::tempdir().unwrap();
-    let proj = tmp.path().join("demo-fw");
-    let keys = tmp.path().join("keys");
-    let other_keys = tmp.path().join("other-keys");
-    let bundle = tmp.path().join("bundle");
-    setup_demo_project(&proj);
+fn verify_catches_a_wrong_key_a_changed_file_and_an_extra_file() {
+    let s = Setup::new();
+    let (code, text) = s.bundle("fw.bin", &["--hw-rev", "1"]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = s.verify("keys");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("WARNING"), "{text}");
 
-    let artifact = tmp.path().join("demo-fw.bin");
-    fs::write(&artifact, b"\xE9\x01\x02\x03firmware-payload").unwrap();
+    s.keygen("other");
+    assert_eq!(s.verify("other").0, Some(1));
 
-    assert!(crakit()
-        .args(["keygen", "--out"])
-        .arg(&keys)
-        .output()
-        .unwrap()
-        .status
-        .success());
-    assert!(crakit()
-        .args(["keygen", "--out"])
-        .arg(&other_keys)
-        .output()
-        .unwrap()
-        .status
-        .success());
+    fs::write(s.path("bundle/install.sh"), "echo").unwrap();
+    let (code, text) = s.verify("keys");
+    assert_eq!(code, Some(1));
+    assert!(text.contains("install.sh is not in the signed"), "{text}");
+    fs::remove_file(s.path("bundle/install.sh")).unwrap();
 
-    let out = crakit()
-        .args(["bundle", "--project"])
-        .arg(&proj)
-        .args(["--artifact"])
-        .arg(&artifact)
-        .args(["--key"])
-        .arg(keys.join("release.key"))
-        .args(["--out"])
-        .arg(&bundle)
-        .args(["--hw-rev", "1"])
-        .output()
-        .unwrap();
+    fs::write(s.path("bundle/fw.bin"), b"\xE9firmwarf").unwrap();
+    assert_eq!(s.verify("keys").0, Some(1));
+}
+
+#[test]
+fn a_failing_release_is_signed_only_when_asked() {
+    let s = Setup::new();
+    fs::remove_file(s.path("demo-fw/SECURITY.md")).unwrap();
+    let (code, text) = s.bundle("fw.bin", &[]);
+    assert_eq!(code, Some(2));
+    assert!(text.contains("not signed"), "{text}");
+    assert!(!s.path("bundle").exists());
+
+    assert_eq!(s.bundle("fw.bin", &["--allow-failing"]).0, Some(0));
+    let (code, text) = s.verify("keys");
+    assert_eq!(code, Some(0));
+    assert!(text.contains("WARNING: signed although"), "{text}");
+}
+
+#[test]
+fn only_the_pinned_key_can_sign() {
+    let s = Setup::new();
+    s.keygen("other");
+    let pin = |keys: &str| {
+        let key = fs::read_to_string(s.path(keys).join("release.pub")).unwrap();
+        let toml = format!(
+            "product = \"demo\"\nrelease_pubkey_hex = \"{}\"\n",
+            key.trim()
+        );
+        fs::write(s.path("demo-fw/crakit.toml"), toml).unwrap();
+    };
+    pin("other");
+    let (code, text) = s.bundle("fw.bin", &[]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("is not the release key"), "{text}");
+    pin("keys");
+    assert_eq!(s.bundle("fw.bin", &[]).0, Some(0));
+}
+
+#[test]
+fn nothing_is_overwritten() {
+    let s = Setup::new();
+    let key = fs::read(s.path("keys/release.key")).unwrap();
+    assert_eq!(s.keygen("keys").0, Some(1));
+    fs::remove_file(s.path("keys/release.pub")).unwrap();
+    assert_eq!(s.keygen("keys").0, Some(1));
+    assert_eq!(fs::read(s.path("keys/release.key")).unwrap(), key);
+
+    // The artifact is already in the output folder.
+    fs::create_dir(s.path("bundle")).unwrap();
+    fs::write(s.path("bundle/fw.bin"), b"\xE9firmware").unwrap();
+    let (code, text) = s.bundle("bundle/fw.bin", &[]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("is not empty"), "{text}");
+    assert_eq!(fs::read(s.path("bundle/fw.bin")).unwrap(), b"\xE9firmware");
+
+    fs::write(s.path("SBOM.spdx.json"), "{}").unwrap();
+    let (code, text) = s.bundle("SBOM.spdx.json", &[]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("rename the artifact"), "{text}");
+}
+
+#[test]
+fn an_ota_package_must_match_its_offer() {
+    let s = Setup::new();
+    let image = b"\xE9image-data";
+    let hash = Sha256::digest(image).into();
+    fs::write(s.path("bad.tgwpkg"), ota_package(2, image, [0xAB; 32])).unwrap();
+    fs::write(s.path("good.tgwpkg"), ota_package(2, image, hash)).unwrap();
+
+    let (code, text) = s.bundle("bad.tgwpkg", &[]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("the OTA offer is for image abab"), "{text}");
+    let (code, text) = s.bundle("good.tgwpkg", &["--hw-rev", "1"]);
+    assert_eq!(code, Some(1));
+    assert!(text.contains("hardware revision 2, not 1"), "{text}");
+
+    let (code, text) = s.bundle("good.tgwpkg", &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let (_, text) = s.verify("keys");
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        text.contains("version code 5, hardware revision 2, 11 bytes"),
+        "{text}"
     );
+    let manifest = fs::read_to_string(s.path("bundle/cra-manifest.json")).unwrap();
+    assert!(manifest.contains("\"hw_rev\": 2"), "{manifest}");
+}
 
-    assert!(crakit()
-        .args(["verify", "--bundle"])
-        .arg(&bundle)
-        .args(["--pubkey"])
-        .arg(keys.join("release.pub"))
-        .output()
+#[cfg(unix)]
+#[test]
+fn the_private_key_is_only_for_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Setup::new();
+    let mode = fs::metadata(s.path("keys/release.key"))
         .unwrap()
-        .status
-        .success());
-
-    assert!(!crakit()
-        .args(["verify", "--bundle"])
-        .arg(&bundle)
-        .args(["--pubkey"])
-        .arg(other_keys.join("release.pub"))
-        .output()
-        .unwrap()
-        .status
-        .success());
-
-    let bundled_fw = bundle.join("demo-fw.bin");
-    let mut bytes = fs::read(&bundled_fw).unwrap();
-    bytes[4] ^= 0x01;
-    fs::write(&bundled_fw, bytes).unwrap();
-    assert!(!crakit()
-        .args(["verify", "--bundle"])
-        .arg(&bundle)
-        .args(["--pubkey"])
-        .arg(keys.join("release.pub"))
-        .output()
-        .unwrap()
-        .status
-        .success());
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[test]
@@ -205,50 +294,4 @@ fn check_fails_on_blocking_advisory_until_vex_mitigates() {
         .output()
         .unwrap();
     assert!(passed.status.success());
-}
-
-#[test]
-fn bundle_records_tgwpkg_header_metadata() {
-    let tmp = tempfile::tempdir().unwrap();
-    let proj = tmp.path().join("demo-fw");
-    let keys = tmp.path().join("keys");
-    let bundle = tmp.path().join("bundle");
-    setup_demo_project(&proj);
-
-    let pkg_path = tmp.path().join("fw-v5.tgwpkg");
-    fs::write(&pkg_path, synthetic_tgwpkg(5, 2, b"\xE9image-data")).unwrap();
-    assert!(crakit()
-        .args(["keygen", "--out"])
-        .arg(&keys)
-        .output()
-        .unwrap()
-        .status
-        .success());
-
-    let out = crakit()
-        .args(["bundle", "--project"])
-        .arg(&proj)
-        .args(["--artifact"])
-        .arg(&pkg_path)
-        .args(["--key"])
-        .arg(keys.join("release.key"))
-        .args(["--out"])
-        .arg(&bundle)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-
-    let verify = crakit()
-        .args(["verify", "--bundle"])
-        .arg(&bundle)
-        .args(["--pubkey"])
-        .arg(keys.join("release.pub"))
-        .output()
-        .unwrap();
-    assert!(verify.status.success());
-    let stdout = String::from_utf8_lossy(&verify.stdout);
-    assert!(
-        stdout.contains("TGWPKG01: version_code=5 hw_rev=2 image_bytes=11 crc_ok=true"),
-        "unexpected verify output: {stdout}"
-    );
 }

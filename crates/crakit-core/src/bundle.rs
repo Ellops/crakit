@@ -1,5 +1,6 @@
 //! Ed25519-signed release attestation bundle (`cra-manifest.json` + `cra-manifest.sig`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::tgwpkg::{inspect_tgwpkg, TgwPkgMetadata};
+use crate::tgwpkg::TgwPkgMetadata;
 
 /// Domain prefix prepended before Ed25519 signing to prevent cross-protocol replay.
 pub const MANIFEST_DOMAIN: &[u8] = b"CRAKIT-MANIFEST-V1\n";
+/// Value of `schema_version` in the manifest.
+pub const MANIFEST_VERSION: u32 = 1;
 /// Filename of the signed JSON manifest inside a release bundle directory.
 pub const MANIFEST_FILE: &str = "cra-manifest.json";
 /// Filename of the hex-encoded Ed25519 signature inside a release bundle directory.
@@ -56,6 +59,12 @@ pub enum BundleError {
         /// Actual SHA-256 hex digest on disk.
         actual: String,
     },
+    /// A file is in the bundle folder, but not in the signed manifest.
+    #[error("{0} is not in the signed manifest")]
+    UnlistedFile(String),
+    /// The manifest was written by a newer version.
+    #[error("unsupported manifest version {0}")]
+    UnsupportedManifest(u32),
     /// Bundle path contains unsafe traversal components.
     #[error("unsafe relative path in manifest: {0}")]
     UnsafePath(String),
@@ -206,8 +215,23 @@ pub struct ReleaseManifest {
     /// Optional metadata extracted if the primary artifact is a `TGWPKG01` OTA package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tgwpkg: Option<TgwPkgMetadata>,
+    /// Whether the checks of `crakit check` passed when the release was signed.
+    pub checks_passed: bool,
     /// All attested files contained in the bundle directory.
     pub files: Vec<FileDigest>,
+}
+
+impl FileDigest {
+    /// Describes a file with these contents.
+    #[must_use]
+    pub fn new(path: &str, role: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.to_string(),
+            role: role.to_string(),
+            size_bytes: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        }
+    }
 }
 
 /// Computes the lowercase hex SHA-256 digest of a byte slice.
@@ -225,19 +249,7 @@ pub fn digest_file(abs_path: &Path, rel_name: &str, role: &str) -> Result<FileDi
         path: abs_path.to_path_buf(),
         source,
     })?;
-    Ok(FileDigest {
-        path: rel_name.to_string(),
-        role: role.to_string(),
-        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        sha256: sha256_hex(&bytes),
-    })
-}
-
-/// Optionally reads `TGWPKG01` header metadata from a firmware file on disk.
-#[must_use]
-pub fn maybe_inspect_tgwpkg(artifact_path: &Path) -> Option<TgwPkgMetadata> {
-    let bytes = fs::read(artifact_path).ok()?;
-    inspect_tgwpkg(&bytes)
+    Ok(FileDigest::new(rel_name, role, &bytes))
 }
 
 /// Writes `cra-manifest.json` and `cra-manifest.sig` into `bundle_dir`.
@@ -273,11 +285,12 @@ pub fn write_signed_bundle(
 
 /// Verifies a signed release bundle offline against `trusted_key`.
 ///
-/// Checks both the Ed25519 signature over the exact manifest bytes and the SHA-256 digest of
-/// every attested file on disk.
+/// Checks the Ed25519 signature over the exact manifest bytes, the SHA-256 digest of every
+/// file in the manifest, and that the folder holds no other file.
 ///
 /// # Errors
-/// Returns [`BundleError`] if the signature is invalid, a file is missing, or any byte differs.
+/// Returns [`BundleError`] if the signature is invalid, or a file is missing, changed or not
+/// in the manifest.
 pub fn verify_bundle(
     bundle_dir: &Path,
     trusted_key: &ReleaseVerifyingKey,
@@ -296,6 +309,9 @@ pub fn verify_bundle(
 
     trusted_key.verify_manifest(&manifest_bytes, &sig_hex)?;
     let manifest: ReleaseManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.schema_version != MANIFEST_VERSION {
+        return Err(BundleError::UnsupportedManifest(manifest.schema_version));
+    }
 
     for entry in &manifest.files {
         validate_safe_relpath(&entry.path)?;
@@ -317,7 +333,34 @@ pub fn verify_bundle(
         }
     }
 
+    let mut listed: BTreeSet<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|f| bundle_dir.join(&f.path))
+        .collect();
+    listed.extend([manifest_path, sig_path]);
+    refuse_unlisted(bundle_dir, bundle_dir, &listed)?;
     Ok(manifest)
+}
+
+/// Whoever installs a verified bundle may use every file in it.
+fn refuse_unlisted(root: &Path, dir: &Path, listed: &BTreeSet<PathBuf>) -> Result<(), BundleError> {
+    let io = |source| BundleError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    for entry in fs::read_dir(dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let path = entry.path();
+        // A link to a folder is not followed, so it counts as a file that is not listed.
+        if entry.file_type().map_err(io)?.is_dir() {
+            refuse_unlisted(root, &path, listed)?;
+        } else if !listed.contains(&path) {
+            let name = path.strip_prefix(root).unwrap_or(&path);
+            return Err(BundleError::UnlistedFile(name.display().to_string()));
+        }
+    }
+    Ok(())
 }
 
 fn validate_safe_relpath(rel: &str) -> Result<(), BundleError> {
@@ -363,6 +406,7 @@ mod tests {
             created_at: "2026-12-20T11:20:00Z".into(),
             signing_pubkey_hex: pubkey.to_hex(),
             tgwpkg: None,
+            checks_passed: true,
             files: vec![digest],
         };
 
@@ -375,6 +419,18 @@ mod tests {
             verify_bundle(tmp.path(), &other),
             Err(BundleError::BadSignature)
         ));
+
+        // A file that nobody signed, in the folder or below it.
+        for extra in ["install.sh", "scripts/install.sh"] {
+            let path = tmp.path().join(extra);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "echo").unwrap();
+            assert!(matches!(
+                verify_bundle(tmp.path(), &pubkey),
+                Err(BundleError::UnlistedFile(_))
+            ));
+            fs::remove_file(path).unwrap();
+        }
 
         // Flip 1 byte in firmware.bin
         let mut bytes = fs::read(&artifact).unwrap();
@@ -402,6 +458,7 @@ mod tests {
             created_at: "2026-12-20T11:20:00Z".into(),
             signing_pubkey_hex: key.verifying_key().to_hex(),
             tgwpkg: None,
+            checks_passed: true,
             files: vec![FileDigest {
                 path: "../secret.txt".into(),
                 role: "artifact".into(),
