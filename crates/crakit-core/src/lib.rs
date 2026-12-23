@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Core library for generating deterministic SBOMs, evaluating EU Cyber Resilience Act
-//! (CRA) release readiness, and signing/verifying firmware release bundles with Ed25519.
+//! The library behind `crakit`: reads `Cargo.lock`, writes SBOMs, checks a project for the
+//! EU Cyber Resilience Act, and signs and verifies release bundles.
 //!
 //! # Example
 //!

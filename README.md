@@ -1,90 +1,103 @@
 # crakit
 
-A Rust CLI and library for generating deterministic SBOMs, checking EU Cyber Resilience Act (CRA) release readiness, and sealing firmware or binary releases with Ed25519 signatures.
+Checks a Rust project before a release, makes its SBOM, and signs the result. For products that fall under the EU Cyber Resilience Act (CRA), Regulation (EU) 2024/2847.
 
-It parses `Cargo.lock` (v3 and v4) directly without invoking `cargo metadata`, so CI gates and offline build hosts can produce byte-reproducible CycloneDX 1.5 and SPDX 2.3 JSON SBOMs in tens of milliseconds.
+- **SBOM:** CycloneDX 1.6 and SPDX 2.3, made from `Cargo.lock`. The same input always gives the same bytes.
+- **Check:** known vulnerabilities, disclosure policy, support period and release key. Exit code 2 stops a CI job.
+- **Signed bundle:** firmware or binary, SBOMs and report in one folder, signed with Ed25519. Customers verify it offline.
 
-![crakit offline wall-clock benchmarks across five Rust workspaces from 27 to 476 locked crates](docs/bench.png)
+It is one program that needs no Rust toolchain and no network. The code has no `unsafe`.
 
-*Regenerate the chart with `python bench/plot.py`.*
-
-## Why this exists
-
-Under the EU Cyber Resilience Act, vulnerability-reporting obligations begin in September 2026 and full compliance requirements—including machine-readable SBOMs, security update support windows, and signed release artifacts—apply in December 2027. `crakit` gives embedded and Rust teams a small, auditable, `unsafe`-free (`#![forbid(unsafe_code)]`) release gate that produces signed evidence bundles customers and auditors can verify offline.
+The reporting duties of the CRA (Art. 14) apply since 11 September 2026, the rest from 11 December 2027.
 
 ## Quickstart
 
 ```bash
-cargo build --release -j 2
+cargo install --git https://github.com/Ellops/crakit crakit-cli
 
-# 1. Scaffold a starter crakit.toml policy in your repo
-crakit init --project .
+crakit init                    # writes crakit.toml; fill in what only you know
+crakit keygen --out keys       # release.key stays secret, release.pub goes to customers
 
-# 2. Generate an Ed25519 release signing keypair (keep release.key offline or in CI secrets)
-crakit keygen --out ./keys
+# All advisories for crates.io, from RustSec and GitHub (about 4 MB)
+curl -LO https://storage.googleapis.com/osv-vulnerabilities/crates.io/all.zip
+unzip -q all.zip -d osv
 
-# 3. Generate deterministic SBOMs (CycloneDX 1.5 or SPDX 2.3)
-crakit sbom --project . --format cyclonedx --out sbom.cyclonedx.json
-crakit sbom --project . --format spdx --out sbom.spdx.json
-
-# 4. Run the CI compliance gate (exits 2 on policy failure)
-crakit check --project . --advisories osv.json --vex vex.json --report cra-report.md
-
-# 5. Build a signed release bundle (artifact + CycloneDX + SPDX + report + manifest + .sig)
-crakit bundle --project . --artifact firmware.bin --key ./keys/release.key \
-  --out ./release-bundle --hw-rev 1 --support-until 2029-12-31
-
-# 6. Verify offline with zero trust (checks Ed25519 signature + every file's SHA-256)
-crakit verify --bundle ./release-bundle --pubkey ./keys/release.pub
+crakit sbom --out sbom.cyclonedx.json
+crakit check --advisories osv --report report.md
+crakit bundle --advisories osv --artifact firmware.bin --key keys/release.key --out release-1.0.0
+crakit verify --bundle release-1.0.0 --pubkey keys/release.pub
 ```
 
-## CRA Control Mapping
+## What `check` looks at
 
-| Control ID | Check | What `crakit check` verifies |
+| Check | CRA | Fails when | Warns when |
+| :--- | :--- | :--- | :--- |
+| `sbom` | Annex I, Part II (1) | `Cargo.lock` is missing, damaged or out of date (exit code 1) | |
+| `known-vulnerabilities` | Annex I, Part I (2)(a) | an advisory at or above `fail_on_severity` applies, or one without a severity | a lower or informational one applies, the newest advisory is older than 30 days, or no advisories were given |
+| `disclosure` | Annex I, Part II (5), (6) | `SECURITY.md` is missing or empty | no contact is set |
+| `support-period` | Art. 13(8) | support has ended, or is shorter than five years after `placed_on_market` without a reason | no end date is set |
+| `release-key` | Annex I, Part II (7) | the pinned key is not valid | no key is pinned |
+
+An unknown setting in `crakit.toml` is an error, so a typing mistake cannot switch a check off.
+
+### Advisories
+
+The first full check of this repository found two problems in its own dependencies:
+
+| Advisory | Package | Severity | Result | Summary |
+| :--- | :--- | :--- | :--- | :--- |
+| RUSTSEC-2026-0543 | chrono 0.4.46 | unmaintained | warning | chrono is unmaintained |
+| RUSTSEC-2026-0620 | curve25519-dalek 4.1.3 | not rated | **FAIL** | Scalar Multiplication Arithmetic Bug in AVX-512 Backend |
+
+Both are gone: one crate was updated, the other replaced. When an update is not possible and the fault does not reach your product, an [OpenVEX](https://github.com/openvex/spec) document can say why. [`examples/openvex.json`](examples/openvex.json) does that for the second one. A statement counts only if it names your product or the crate, and gives a reason that the specification allows.
+
+When something is unclear, `crakit` takes the careful side. A version range that it cannot read counts as affected, and a vulnerability that nobody has rated fails the check.
+
+## The signed bundle
+
+`bundle` runs the same checks and signs nothing if one fails (`--allow-failing` signs anyway, and the manifest says so). The folder has the artifact, both SBOMs, the report, the VEX document if there is one, `cra-manifest.json` with the SHA-256 of each file, and the signature in `cra-manifest.sig`.
+
+`verify` checks the signature, every file, and that the folder has no other file.
+
+If `release_pubkey_hex` is set in `crakit.toml`, no other key can sign. A `TGWPKG01` firmware package from [tgw-control-ota](https://github.com/Ellops/tgw-control-ota) or [tgw-studio](https://github.com/Ellops/tgw-studio) is checked against its own header first, and its version code and hardware revision go into the manifest.
+
+## How it was tested
+
+| Question | Compared with | Result |
 | :--- | :--- | :--- |
-| `CRA-ANNEX-I-SBOM` | Deterministic SBOM source | `Cargo.lock` v3/v4 parses cleanly into a dependency graph with `pkg:cargo/` PURLs and SHA-256 checksums. |
-| `CRA-13.6` | Vulnerability disclosure | `SECURITY.md` exists in the repo root and `security_contact` is set in `crakit.toml`. |
-| `CRA-13.8` | Security support window | `support_until` (`YYYY-MM-DD`) is declared and has not expired. |
-| `CRA-ANNEX-I-SIG` | Signed release attestation | Validates configured `release_pubkey_hex` (64 hex chars). `crakit bundle` signs with domain prefix `CRAKIT-MANIFEST-V1\n` and `verify` uses strict Ed25519 checks. |
-| `CRA-LIC` | Workspace license policy | Enforces `denied_licenses` and optional `allowed_licenses` on local workspace crates. |
-| `CRA-ANNEX-I-VULN` | Advisory & VEX gate | Matches locked versions against offline OSV-style JSON advisories; OpenVEX-style `not_affected` statements only pass when paired with a justification or impact statement. |
+| Does it find the right advisories? | `osv-scanner` 2.8.1 with the same database, on every version boundary in it | 24,647 crate versions, 16,390 affected, no difference |
+| Are all shipped crates in the SBOM? | `cargo tree` on nine workspaces, `cargo-cyclonedx` 0.5.10 on four | none missing |
+| Are the SBOMs valid? | the validators of the CycloneDX and SPDX projects | 18 of 18, and CI repeats it for this repository |
 
-## `TGWPKG01` OTA Package Support
+## Speed
 
-When the `--artifact` passed to `crakit bundle` is a `TGWPKG01` signed OTA firmware package (from [`tgw-control-ota`](https://github.com/Ellops/tgw-control-ota) / [`tgw-studio`](https://github.com/Ellops/tgw-studio)), `crakit` automatically parses the embedded `TGW2` `OtaOffer` header, checks its CRC-16/CCITT-FALSE, and records `version_code`, `hw_rev`, image size, and digest inside `cra-manifest.json`. Plain ELF/bin firmware images work identically without the `tgwpkg` field.
-
-## Measured Performance
-
-Measured on `Windows 11` (AMD64), Python 3.12.10, best wall-clock time including process startup (5 runs per SBOM/`check`/`verify`, 3 runs per `bundle`, 64 KiB synthetic artifact). Full output is in [`bench/results.md`](bench/results.md).
-
-| Workspace | Locked Packages | CycloneDX 1.5 | SPDX 2.3 | `check` | `bundle` (sign) | `verify` |
+| Project | Locked crates | `sbom` | `check` | `check` with all advisories | `bundle` | `verify` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `spikeguard` | 27 | 20.3 ms | 20.1 ms | 17.9 ms | 36.9 ms | 17.0 ms |
-| `telemetry-node-esp32` | 34 | 20.3 ms | 20.4 ms | 17.5 ms | 36.6 ms | 17.2 ms |
-| `tgw-control-ota` | 45 | 21.2 ms | 21.0 ms | 18.1 ms | 39.0 ms | 17.2 ms |
-| `tgw-studio` | 476 | 35.9 ms | 40.0 ms | 32.1 ms | 110.2 ms | 24.6 ms |
-| `crakit` | 154 | 35.1 ms | 25.3 ms | 19.3 ms | 48.6 ms | 17.3 ms |
+| `spikeguard` | 27 | 23 ms | 22 ms | 993 ms | 40 ms | 20 ms |
+| `tgw-control-ota` | 46 | 27 ms | 26 ms | 994 ms | 47 ms | 20 ms |
+| `crakit` | 134 | 26 ms | 23 ms | 992 ms | 46 ms | 20 ms |
+| `hookrelay` | 300 | 34 ms | 28 ms | 989 ms | 62 ms | 21 ms |
+| `tgw-studio` | 476 | 41 ms | 28 ms | 992 ms | 73 ms | 21 ms |
 
-Reproduce with `cargo build --release -j 2 && python bench/bench.py`.
-
-## Workspace Layout
-
-- `crates/crakit-core`: library (`#![forbid(unsafe_code)]`) — lockfile parser, CycloneDX 1.5 / SPDX 2.3 builders, policy + OSV/VEX evaluator, Ed25519 manifest signer/verifier, `TGWPKG01` header inspector, Markdown renderer.
-- `crates/crakit-cli`: `crakit` binary (`init`, `keygen`, `sbom`, `check`, `bundle`, `verify`).
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+Median of 10 runs on Windows 11 with a 1 MiB artifact, program start included. Reading the 3,363 advisory files takes most of the second. Repeat it with [`bench/bench.py`](bench/bench.py).
 
 ## Limits
 
-- `crakit` is an engineering helper, **not legal advice** or a formal EU conformity-assessment certification.
-- Parsing `Cargo.lock` directly avoids running `cargo`, which means **external crate licenses** are not read from the Cargo registry cache (`NOASSERTION` in SPDX); license policy enforcement currently covers local workspace crates declared in `Cargo.toml`.
-- Advisory matching uses an offline JSON array (`--advisories osv.json`) with Cargo semver ranges rather than live RustSec/OSV network fetches.
-- Release private keys are stored as hex files (`0600` on Unix); hardware security modules (HSM) and PKCS#11/KMS signers are not integrated yet.
-- `Cargo.lock` v1/v2 and non-Cargo ecosystems (C/CMake, npm, Python) are out of scope in `0.1.0`.
+- **Not legal advice.** The checks cover what can be read from a project. The CRA asks for much more, such as a risk assessment and technical documentation, and a passing check does not make a product conform.
+- **Only Rust crates.** C libraries, the operating system and other languages are not in the SBOM. Neither is C code inside a `-sys` crate, although advisories for that crate are found.
+- **More than one build needs.** `Cargo.lock` covers all platforms and all optional features, so the SBOM can list crates that a certain build leaves out. Build tools and macros are listed like any other crate. Crates used only by tests are left out, but their advisories still count.
+- **No licences of external crates.** `Cargo.lock` does not have them. [`cargo-cyclonedx`](https://github.com/CycloneDX/cyclonedx-rust-cargo) writes them into the SBOM, and [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) can enforce rules about them.
+- **BSI TR-03183-2** asks for more than these SBOMs have, for example SPDX 3.0.1. `crakit` was not checked against it.
+- **Keys are plain files.** There is no support for a hardware token or a key service.
+
+## Development
+
+`crates/crakit-core` is the library, `crates/crakit-cli` the program.
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
 ## License
 

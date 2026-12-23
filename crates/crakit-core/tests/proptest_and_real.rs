@@ -6,6 +6,7 @@ use crakit_core::bundle::{
 };
 use crakit_core::lockfile::DependencyGraph;
 use crakit_core::sbom::{build_cyclonedx, build_spdx, SbomOptions};
+use crakit_core::vex::VexDocument;
 use proptest::prelude::*;
 
 proptest! {
@@ -71,6 +72,12 @@ fn self_lockfile_produces_valid_cyclonedx_and_spdx() {
 
     let spdx = build_spdx(&graph, &SbomOptions::default());
     assert_eq!(spdx["packages"].as_array().unwrap().len(), shipped + 1);
+}
+
+#[test]
+fn the_example_vex_document_is_valid() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/openvex.json");
+    VexDocument::from_file(&example).unwrap();
 }
 
 #[test]

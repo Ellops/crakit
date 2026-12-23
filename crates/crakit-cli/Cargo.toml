@@ -1,9 +1,10 @@
 [package]
 name = "crakit-cli"
-description = "CLI for EU Cyber Resilience Act (CRA) SBOMs, policy checks and signed release bundles"
+description = "Checks a Rust project before a release, makes its SBOM, and signs the result"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 

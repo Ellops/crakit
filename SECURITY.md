@@ -1,14 +1,14 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+Please report a vulnerability in private, with
+[a GitHub security advisory](https://github.com/Ellops/crakit/security/advisories/new).
+Do not open a public issue for it.
 
-If you discover a security issue in `crakit` (for example, signature verification bypass, path traversal during bundle verification, or lockfile parsing panics), please report it privately before opening a public issue:
+These would be vulnerabilities in `crakit`, for example:
 
-- **Email:** `ewerton.va.lopes@gmail.com`
-- **Subject prefix:** `[SECURITY][crakit]`
+- `verify` accepts a bundle that was changed or signed with another key
+- `check` passes although a given advisory applies
+- a bundle makes `verify` read or write outside its folder
 
-Include the `crakit` version, a minimal reproduction input, and the expected versus actual behavior. Initial acknowledgement is targeted within 72 hours.
-
-## Supported Versions
-
-Security fixes are maintained for the current `0.1.x` release line on `main`.
+Say which version you used, and add the smallest input that shows the problem. Fixes are
+made on `main`.

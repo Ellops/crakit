@@ -1,9 +1,10 @@
 [package]
 name = "crakit-core"
-description = "EU Cyber Resilience Act (CRA) SBOM, policy gate, VEX and Ed25519 signed release attestation library"
+description = "SBOMs, release checks for the EU Cyber Resilience Act, and signed bundles for Rust projects"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 

@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
+repository = "https://github.com/Ellops/crakit"
 authors = ["Ewerton Vasconcelos Lopes <81588048+Ellops@users.noreply.github.com>"]
 
 [workspace.lints.rust]
