@@ -67,6 +67,7 @@ If `release_pubkey_hex` is set in `crakit.toml`, no other key can sign. A `TGWPK
 | :--- | :--- | :--- |
 | Does it find the right advisories? | `osv-scanner` 2.8.1 with the same database, on every version boundary in it | 24,647 crate versions, 16,390 affected, no difference |
 | Are all shipped crates in the SBOM? | `cargo tree` on nine workspaces, `cargo-cyclonedx` 0.5.10 on four | none missing |
+| Is the output the same everywhere? | Windows 11 and Debian 12, both formats, four projects | the same bytes |
 | Are the SBOMs valid? | the validators of the CycloneDX and SPDX projects | 18 of 18, and CI repeats it for this repository |
 
 ## Speed
