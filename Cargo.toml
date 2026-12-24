@@ -33,4 +33,4 @@ clap = { version = "4", features = ["derive"] }
 comfy-table = "7"
 tempfile = "3"
 proptest = "1"
-crakit-core = { path = "crates/crakit-core" }
+crakit-core = { path = "crates/crakit-core", version = "0.1.0" }

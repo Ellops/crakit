@@ -13,7 +13,7 @@ The reporting duties of the CRA (Art. 14) apply since 11 September 2026, the res
 ## Quickstart
 
 ```bash
-cargo install --git https://github.com/Ellops/crakit crakit-cli
+cargo install crakit-cli
 
 crakit init                    # writes crakit.toml; fill in what only you know
 crakit keygen --out keys       # release.key stays secret, release.pub goes to customers
